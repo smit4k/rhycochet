@@ -30,7 +30,7 @@ pub fn parse(bytes: &[u8]) -> Result<Map> {
 
 fn parse_v1(mut r: Reader) -> Result<Map> {
     r.take(2)?; // reserved
-    r.line()?; // map ID
+    let id = r.line()?.trim().to_owned();
     let title = r.line()?.trim().to_owned();
     let mappers = r
         .line()?
@@ -62,6 +62,7 @@ fn parse_v1(mut r: Reader) -> Result<Map> {
     }
 
     Ok(Map {
+        id,
         title,
         mappers,
         difficulty,
@@ -97,7 +98,7 @@ fn parse_v2(mut r: Reader) -> Result<Map> {
     let definitions = r.section()?;
     let markers = r.section()?;
 
-    r.string()?; // map ID
+    let id = r.string()?.trim().to_owned();
     let title = r.string()?.trim().to_owned();
     r.string()?; // song name, which in practice repeats the title
     let mapper_count = r.u16()?;
@@ -120,6 +121,7 @@ fn parse_v2(mut r: Reader) -> Result<Map> {
     let notes = read_markers(r.at(markers)?, marker_count, &definitions)?;
 
     Ok(Map {
+        id,
         title,
         mappers,
         difficulty,

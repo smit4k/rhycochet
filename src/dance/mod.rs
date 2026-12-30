@@ -19,7 +19,7 @@ pub const CURSOR_BOUNDS: Vec2 = Vec2::splat(1.5 - 0.2625 / 2.0);
 /// When the cursor starts moving, which is as the song's lead-in does.
 pub const START_MS: f64 = -1500.0;
 
-pub trait Mover: Send {
+pub trait Mover: Send + Sync {
     /// Where the cursor is, in the same coordinates as
     /// [`Note::position`].
     fn position(&self, time_ms: f64) -> Vec2;

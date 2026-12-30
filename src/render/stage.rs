@@ -3,6 +3,7 @@
 
 use std::f32::consts::TAU;
 use std::ops::Range;
+use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Vec2, Vec3, Vec4};
@@ -10,9 +11,11 @@ use glam::{Vec2, Vec3, Vec4};
 use super::glow::Glow;
 use super::text::{Alignment, Typesetter};
 use crate::changes::{Changes, Mod};
-use crate::dance::{self, Mover, Path, START_MS};
+use crate::dance::{self, Mover, START_MS};
 use crate::game::{Profile, Rays, Trail};
+use crate::judge::{Grade, Results, Tally};
 use crate::map::Note;
+use crate::replay::Replay;
 
 /// How far the camera is from where notes are hit.
 const CAMERA_DISTANCE: f32 = 3.311;
@@ -47,6 +50,16 @@ const RAYS_PER_INTENSITY: f32 = 85.0;
 /// Text is this many times larger in the atlas than on the screen.
 const TEXT_SUPERSAMPLING: f32 = 2.0;
 
+/// How a map is played.
+#[derive(Clone, Default)]
+pub struct Performance {
+    pub options: dance::Options,
+    /// If there is a replay then all but which part to show has to be from it.
+    pub changes: Changes,
+    /// To follow instead of dancing.
+    pub replay: Option<Arc<Replay>>,
+}
+
 /// Everything about a map and the player's settings that affects how it looks.
 pub struct Stage {
     /// When and where they are played, but closer together than they should be
@@ -61,8 +74,11 @@ pub struct Stage {
     profile: Profile,
     /// Those that share the notes.
     cursors: Vec<Dancer>,
-    options: dance::Options,
-    changes: Changes,
+    performance: Performance,
+    /// How many of the notes were reached in the replay.
+    judged: usize,
+    results: Results,
+    unmatched_hits: usize,
     /// Whether to show what is around the playfield.
     pub show_hud: bool,
     length_ms: f64,
@@ -70,7 +86,7 @@ pub struct Stage {
 
 /// One of the cursors.
 struct Dancer {
-    path: Path,
+    path: Box<dyn Mover>,
     /// `None` for the game's own cursor.
     glow: Option<Glow>,
 }
@@ -88,7 +104,7 @@ pub enum Image {
     GlowTrail,
     GlowCursor,
     GlowCursorTop,
-    Grade,
+    Grade(Grade),
     Background(usize),
 }
 
@@ -265,16 +281,28 @@ impl Stage {
         song_length_ms: f64,
         profile: Profile,
         note_colours: Vec<Vec3>,
-        options: dance::Options,
-        changes: Changes,
+        performance: Performance,
     ) -> Self {
+        let changes = performance.changes;
         let last_note_ms = |notes: &[Note]| notes.last().map_or(0.0, |n| f64::from(n.time_ms));
         let song_length_ms = song_length_ms.max(last_note_ms(notes));
+        let judged = performance.replay.as_ref().map_or(0, |replay| {
+            // Neither of these start from the first note if they are cut.
+            let first = notes.partition_point(|note| note.time_ms < replay.start_ms);
+            let skipped = notes.partition_point(|note| note.time_ms < changes.start_ms);
+            (first + replay.judged).saturating_sub(skipped)
+        });
         let (notes, skipped) = changes.notes(notes);
         let after_last_ms = last_note_ms(&notes) + AFTER_LAST_NOTE_MS;
         let mut length_ms = changes.played_ms(song_length_ms).max(after_last_ms);
         if let Some(end_ms) = changes.end_ms {
             length_ms = length_ms.min(changes.played_ms(end_ms.into()));
+        }
+        if let Some(replay) = &performance.replay
+            && replay.failed_ms.is_some()
+        {
+            let failed_ms = changes.played_ms(replay.end_ms().into());
+            length_ms = length_ms.min(failed_ms.max(0.0) + AFTER_LAST_NOTE_MS);
         }
         let mut stage = Self {
             notes,
@@ -284,8 +312,10 @@ impl Stage {
             song_length_ms,
             profile,
             cursors: Vec::new(),
-            options,
-            changes,
+            performance,
+            judged,
+            results: Results::of_dance(&[], &[]),
+            unmatched_hits: 0,
             show_hud: true,
             length_ms,
         };
@@ -294,9 +324,10 @@ impl Stage {
     }
 
     pub fn set_options(&mut self, options: dance::Options) {
-        let previous = std::mem::replace(&mut self.options, options);
+        let previous = std::mem::replace(&mut self.performance.options, options);
         let glows = |options: dance::Options| options.cursor != dance::Cursor::Rhythia;
-        if (options.style, options.tag) != (previous.style, previous.tag) {
+        let is_dance = self.performance.replay.is_none();
+        if is_dance && (options.style, options.tag) != (previous.style, previous.tag) {
             self.plan();
         } else if options.length != previous.length || glows(options) != glows(previous) {
             self.set_glow();
@@ -309,15 +340,37 @@ impl Stage {
     }
 
     fn plan(&mut self) {
-        let dance::Options { style, tag, .. } = self.options;
-        let paths = style.plan(&self.notes, self.length_ms, tag.max(1));
+        let Performance {
+            options, changes, ..
+        } = &self.performance;
+        let paths: Vec<Box<dyn Mover>> = match &self.performance.replay {
+            Some(replay) => {
+                let mut hits = replay.hits(changes);
+                // Any from outside the part being shown are for other notes.
+                let end_ms = changes.end_ms.map_or(f64::INFINITY, |ms| {
+                    changes.played_ms(ms.into()) - Results::ROUNDING_MS
+                });
+                hits.retain(|(time_ms, _)| (0.0..end_ms).contains(time_ms));
+                (self.results, self.unmatched_hits) =
+                    Results::of_replay(&self.notes, &hits, self.judged);
+                vec![Box::new(replay.track(changes))]
+            }
+            None => {
+                let tag = options.tag.max(1);
+                let paths = options.style.plan(&self.notes, self.length_ms, tag);
+                let movers: Vec<_> = paths.iter().map(|path| path as &dyn Mover).collect();
+                self.results = Results::of_dance(&self.notes, &movers);
+                let paths = paths.into_iter().map(|path| Box::new(path) as Box<_>);
+                paths.collect()
+            }
+        };
         let cursors = paths.into_iter().map(|path| Dancer { path, glow: None });
         self.cursors = cursors.collect();
         self.set_glow();
     }
 
     fn set_glow(&mut self) {
-        let (options, end_ms) = (self.options, self.length_ms);
+        let (options, end_ms) = (self.performance.options, self.length_ms);
         if options.cursor == dance::Cursor::Rhythia {
             for cursor in &mut self.cursors {
                 cursor.glow = None;
@@ -328,14 +381,28 @@ impl Stage {
         std::thread::scope(|scope| {
             for (i, cursor) in self.cursors.iter_mut().enumerate() {
                 scope.spawn(move || {
-                    cursor.glow = Some(Glow::new(options, i, &cursor.path, START_MS, end_ms));
+                    cursor.glow = Some(Glow::new(options, i, &*cursor.path, START_MS, end_ms));
                 });
             }
         });
     }
 
     pub fn changes(&self) -> Changes {
-        self.changes
+        self.performance.changes
+    }
+
+    /// Says if the replay doesn't seem to be for this version of the map, which
+    /// is when some of its hits aren't on any note.
+    pub fn mismatch(&self) -> Option<String> {
+        (self.unmatched_hits > 0).then(|| {
+            let hits = self.unmatched_hits;
+            format!("{hits} hits aren't on any note, so the map may have changed since this replay")
+        })
+    }
+
+    /// How the whole of it went, or will go.
+    pub fn result(&self) -> Tally {
+        self.results.at(f64::INFINITY)
     }
 
     /// How long the song is, from before any changes.
@@ -380,7 +447,7 @@ impl Stage {
         // for mirror images is always that of the grid.
         let positions = self.cursors.iter().map(|c| c.path.position(time_ms));
         let middle = positions.sum::<Vec2>() / self.cursors.len() as f32;
-        let mirror = self.options.mirror.max(1);
+        let mirror = self.performance.options.mirror.max(1);
         let middle = if mirror > 1 { Vec2::ZERO } else { middle };
         let camera = middle * profile.parallax;
         let playfield = Plane {
@@ -409,7 +476,7 @@ impl Stage {
         for (i, playfield) in copies.iter().enumerate() {
             for cursor in &self.cursors {
                 let Some(glow) = &cursor.glow else {
-                    self.add_cursor(&mut frame, playfield, &cursor.path, time_ms);
+                    self.add_cursor(&mut frame, playfield, &*cursor.path, time_ms);
                     continue;
                 };
                 let before = (!is_alone).then(|| std::mem::take(&mut frame.draws));
@@ -424,7 +491,7 @@ impl Stage {
         frame
     }
 
-    fn add_cursor(&self, frame: &mut Frame, playfield: &Plane, path: &Path, time_ms: f64) {
+    fn add_cursor(&self, frame: &mut Frame, playfield: &Plane, path: &dyn Mover, time_ms: f64) {
         let cursor = path.position(time_ms);
         let profile = &self.profile;
         let size = Vec2::splat(CURSOR_SIZE * profile.cursor.scale);
@@ -461,7 +528,7 @@ impl Stage {
         let profile = &self.profile;
         let approach_ms = profile.spawn_distance / profile.approach_rate * 1000.0;
         let speed = profile.approach_rate * SPEED_SCALE / 1000.0;
-        let mods = self.changes.mods;
+        let mods = self.performance.changes.mods;
         let vanishes = if mods.has(Mod::Ghost) {
             Some(GHOST)
         } else if mods.has(Mod::HalfGhost) || profile.half_ghost {
@@ -471,11 +538,14 @@ impl Stage {
         };
         let start = self
             .notes
-            .partition_point(|n| f64::from(n.time_ms) <= time_ms);
+            .partition_point(|n| f64::from(n.time_ms) <= time_ms - Results::LONGEST_LEFT_MS);
         let end = self
             .notes
             .partition_point(|n| f64::from(n.time_ms) < time_ms + f64::from(approach_ms));
         for (i, note) in (start..end).zip(&self.notes[start..end]).rev() {
+            if !self.results.is_left(i, time_ms) {
+                continue;
+            }
             let time_left = (f64::from(note.time_ms) - time_ms) as f32;
             let fade_ms = (approach_ms * profile.fade_length).max(1e-3);
             let mut opacity = ((approach_ms - time_left) / fade_ms).min(1.0);
@@ -485,7 +555,7 @@ impl Stage {
             let index = self.skipped + i;
             let mut position = note.position;
             if mods.has(Mod::Chaos) {
-                position += chaos(index, time_left * self.changes.speed);
+                position += chaos(index, time_left * self.performance.changes.speed);
             }
             let colour = self.note_colours[index % self.note_colours.len()]
                 .extend(opacity * profile.note_opacity);
@@ -551,7 +621,8 @@ impl Stage {
             colour: profile.text_colour.extend(opacity),
         };
 
-        let song_ms = self.changes.song_ms(time_ms);
+        let tally = self.results.at(time_ms);
+        let song_ms = self.performance.changes.song_ms(time_ms);
         let elapsed_ms = song_ms.clamp(0.0, self.song_length_ms);
         if profile.song_info {
             let title = Vec2::new(0.0, 0.3411);
@@ -584,10 +655,14 @@ impl Stage {
             );
         }
         if let Some(bar) = profile.health_bar {
-            frame.bar(&bottom, &HEALTH_BAR, 1.0, bar.colour.extend(bar.opacity));
+            if tally.health < 1.0 {
+                let empty = Vec3::ONE.extend(EMPTY_BAR_OPACITY);
+                frame.bar(&bottom, &HEALTH_BAR, 1.0, empty);
+            }
+            let colour = bar.colour.extend(bar.opacity);
+            frame.bar(&bottom, &HEALTH_BAR, tally.health, colour);
         }
 
-        let hits = self.hits(time_ms);
         let opacity = profile.panel_opacity;
         let mut entry = |plane: &Plane, x, heights: [f32; 2], label: &str, value: &str| {
             let [label_y, value_y] = heights.map(|y| Vec2::new(x, y));
@@ -604,11 +679,18 @@ impl Stage {
         const UPPER: [f32; 2] = [1.0154, 0.8707];
         const LOWER: [f32; 2] = [-0.9224, -1.0671];
         if profile.accuracy {
-            let accuracy = if hits > 0 { "100%" } else { "--" };
-            entry(&left, -SIDE_CENTRE, LOWER, "ACCURACY", accuracy);
+            let accuracy = tally.accuracy();
+            let accuracy = accuracy.map_or("--".to_owned(), format_accuracy);
+            entry(&left, -SIDE_CENTRE, LOWER, "ACCURACY", &accuracy);
         }
         if profile.misses {
-            entry(&right, SIDE_CENTRE, UPPER, "MISSES", "0");
+            entry(
+                &right,
+                SIDE_CENTRE,
+                UPPER,
+                "MISSES",
+                &tally.misses.to_string(),
+            );
         }
         if profile.notes {
             entry(
@@ -616,26 +698,26 @@ impl Stage {
                 SIDE_CENTRE,
                 LOWER,
                 "NOTES",
-                &format!("{hits}/{hits}"),
+                &format!("{}/{}", tally.hits, tally.judged()),
             );
         }
-        self.add_grade(frame, &left, hits);
+        self.add_grade(frame, &left, tally.grade());
     }
 
-    fn add_grade(&self, frame: &mut Frame, panel: &Plane, hits: usize) {
-        if self.profile.grade && hits > 0 {
+    fn add_grade(&self, frame: &mut Frame, panel: &Plane, grade: Option<Grade>) {
+        if let Some(grade) = grade.filter(|_| self.profile.grade) {
             let position = Vec2::new(-0.4247, 0.9538);
             let size = Vec2::new(0.3194, 0.2993);
             let colour = Vec3::ONE.extend(self.profile.panel_opacity);
-            frame.image(Image::Grade, panel, position, size, colour);
+            frame.image(Image::Grade(grade), panel, position, size, colour);
         }
     }
+}
 
-    /// Every note is hit for now, as the cursor's path isn't judged yet.
-    fn hits(&self, time_ms: f64) -> usize {
-        self.notes
-            .partition_point(|n| f64::from(n.time_ms) <= time_ms)
-    }
+/// Has no more than two decimal places, and only says 100% if it is.
+fn format_accuracy(accuracy: f64) -> String {
+    let percent = (accuracy * 10_000.0).floor() / 100.0;
+    format!("{percent}%")
 }
 
 /// How notes fade before they arrive, by how long is left until they do. These
@@ -826,8 +908,10 @@ mod tests {
             song_length_ms,
             Profile::default(),
             vec![Vec3::X, Vec3::Y],
-            dance::Options::default(),
-            changes,
+            Performance {
+                changes,
+                ..Performance::default()
+            },
         )
     }
 
@@ -921,12 +1005,20 @@ mod tests {
     }
 
     #[test]
+    fn accuracy_is_never_rounded_up() {
+        assert_eq!(format_accuracy(1.0), "100%");
+        assert_eq!(format_accuracy(0.99999), "99.99%");
+        assert_eq!(format_accuracy(212.0 / 230.0), "92.17%");
+        assert_eq!(format_accuracy(0.5), "50%");
+    }
+
+    #[test]
     fn everything_is_mirrored() {
         let mut stage = stage(&[2000], 0.0);
         stage.set_options(dance::Options {
             tag: 2,
             mirror: 4,
-            ..stage.options
+            ..stage.performance.options
         });
         let copies = [0.0, 0.25, 0.5, 0.75].map(|turn| PLAYFIELD.turned(turn * TAU));
         let mut frame = Frame::default();
@@ -952,7 +1044,7 @@ mod tests {
         let stage = stage(&[1000], 0.0);
         let has_grade = |time_ms| {
             let mut frame = Frame::default();
-            stage.add_grade(&mut frame, &PLAYFIELD, stage.hits(time_ms));
+            stage.add_grade(&mut frame, &PLAYFIELD, stage.results.at(time_ms).grade());
             !frame.draws.is_empty()
         };
         assert!(!has_grade(999.0));

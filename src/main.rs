@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -12,7 +13,8 @@ use rhycochet::game::{Game, Profile};
 use rhycochet::gpu::Gpu;
 use rhycochet::map::Map;
 use rhycochet::record::{self, Recording};
-use rhycochet::render::{Scene, Stage};
+use rhycochet::render::{Performance, Scene, Stage};
+use rhycochet::replay::{self, Replay, Score};
 use rhycochet::saved_recording;
 use rhycochet::settings::{Encoder, Quality, RESOLUTIONS, Video};
 
@@ -20,7 +22,7 @@ use rhycochet::settings::{Encoder, Quality, RESOLUTIONS, Video};
 #[derive(Parser)]
 #[command(name = "rhycochet", version, args_conflicts_with_subcommands = true)]
 struct Cli {
-    /// A map to select in the launcher, which opens if there is no command
+    /// A map or replay to select in the launcher, which opens if there is no command
     map: Option<PathBuf>,
     #[command(subcommand)]
     command: Option<Command>,
@@ -30,10 +32,16 @@ struct Cli {
 enum Command {
     /// Print a map's title, note count and other details
     Info { map: PathBuf },
+    /// List your scores in Rhythia, which can be watched with --replay
+    Replays {
+        /// Only list scores on this map
+        map: Option<PathBuf>,
+    },
     /// Play a map in a window (Esc to quit), with the graphics and audio settings
     /// from the launcher
     Play {
-        map: PathBuf,
+        #[command(flatten)]
+        what: What,
         #[command(flatten)]
         changes: ChangeArgs,
         #[command(flatten)]
@@ -41,7 +49,8 @@ enum Command {
     },
     /// Save a video of a map being played, which needs ffmpeg
     Record {
-        map: PathBuf,
+        #[command(flatten)]
+        what: What,
         /// Where to save it, instead of in the folder from the launcher
         #[arg(short, long, value_name = "FILE")]
         output: Option<PathBuf>,
@@ -60,6 +69,47 @@ enum Command {
         #[command(flatten)]
         look: LookArgs,
     },
+}
+
+/// What to play.
+#[derive(Args)]
+struct What {
+    /// Not needed for a replay if the map is in Rhythia's library
+    #[arg(required_unless_present = "replay")]
+    map: Option<PathBuf>,
+    /// Watch a replay file instead of a dance, or one of your scores by its
+    /// number in `rhycochet replays`
+    #[arg(
+        long,
+        value_name = "FILE OR NUMBER",
+        conflicts_with_all = ["speed", "pitch", "mods", "dance", "tag"],
+    )]
+    replay: Option<PathBuf>,
+}
+
+impl What {
+    fn load(self, changes: Changes, options: Options) -> Result<(Map, Performance)> {
+        let mut performance = Performance {
+            options,
+            changes,
+            replay: None,
+        };
+        let replay = self.replay.map(|replay| {
+            let number = replay.to_str().and_then(|number| number.parse().ok());
+            number.map_or_else(|| Replay::read(&replay), Replay::load)
+        });
+        let replay = replay.transpose()?;
+        let path = match (self.map, &replay) {
+            (Some(map), _) => map,
+            (None, Some(replay)) => replay.map()?,
+            (None, None) => bail!("a map is needed"),
+        };
+        if let Some(replay) = replay {
+            performance.changes = replay.changes(changes);
+            performance.replay = Some(Arc::new(replay));
+        }
+        Ok((Map::load(&path)?, performance))
+    }
 }
 
 /// How a map is played other than how it was made.
@@ -194,13 +244,17 @@ fn main() -> Result<()> {
     };
     match command {
         Command::Info { map } => info(&map),
-        Command::Play { map, changes, look } => {
-            let map = Map::load(&map)?;
-            let changes = changes.changes();
-            app::play(map, look.options(), changes, look.game()?, !look.no_hud)
+        Command::Replays { map } => list_replays(map.as_deref()),
+        Command::Play {
+            what,
+            changes,
+            look,
+        } => {
+            let (map, performance) = what.load(changes.changes(), look.options())?;
+            app::play(map, performance, look.game()?, !look.no_hud)
         }
         Command::Record {
-            map,
+            what,
             output,
             resolution,
             fps,
@@ -209,7 +263,8 @@ fn main() -> Result<()> {
             changes,
             look,
         } => {
-            let changes = changes.changes();
+            let (map, performance) = what.load(changes.changes(), look.options())?;
+            let changes = performance.changes;
             let saved = saved_recording();
             let video = Video {
                 resolution: resolution.unwrap_or(saved.video.resolution),
@@ -217,7 +272,6 @@ fn main() -> Result<()> {
                 quality: quality.unwrap_or(saved.video.quality),
                 encoder: encoder.unwrap_or(saved.video.encoder),
             };
-            let map = Map::load(&map)?;
             let output = output.unwrap_or_else(|| record::output_in(&saved.folder, &map.title));
             ensure!(!output.exists(), "{} already exists", output.display());
             let ffmpeg = saved.ffmpeg.context("ffmpeg is needed to record")?;
@@ -230,10 +284,12 @@ fn main() -> Result<()> {
                 song.duration_ms(),
                 game.profile.clone(),
                 game.note_colours()?,
-                look.options(),
-                changes,
+                performance,
             );
             changes.check(stage.song_length_ms())?;
+            if let Some(mismatch) = stage.mismatch() {
+                eprintln!("{mismatch}");
+            }
             stage.show_hud = !look.no_hud;
             let scene = Scene {
                 renderer: gpu.renderer(&game, saved.samples)?,
@@ -291,6 +347,33 @@ fn hide_own_console() {
 
 #[cfg(not(windows))]
 fn hide_own_console() {}
+
+fn list_replays(map: Option<&Path>) -> Result<()> {
+    let mut scores = replay::scores()?;
+    if let Some(path) = map {
+        let path = std::path::absolute(path)?;
+        let id = Map::load(&path)?.id;
+        scores.retain(|score| score.is_for(&path, &id));
+    }
+    if scores.is_empty() {
+        println!("There are no scores");
+    }
+    for score in scores {
+        println!("{:>5}  {}", score.id, describe_score(&score));
+    }
+    Ok(())
+}
+
+fn describe_score(score: &Score) -> String {
+    let mut text = format!(
+        "{}  {:>6.2}%  {:>4} missed  {:.2}x  {}",
+        score.played_at, score.accuracy, score.misses, score.speed, score.map.title
+    );
+    if !score.passed {
+        text += " (failed)";
+    }
+    text
+}
 
 fn info(path: &Path) -> Result<()> {
     let map = Map::load(path)?;

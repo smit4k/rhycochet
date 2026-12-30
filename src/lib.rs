@@ -4,11 +4,13 @@ pub mod changes;
 pub mod dance;
 pub mod game;
 pub mod gpu;
+pub mod judge;
 mod launcher;
 mod library;
 pub mod map;
 pub mod record;
 pub mod render;
+pub mod replay;
 pub mod settings;
 mod ui;
 

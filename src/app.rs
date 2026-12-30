@@ -10,18 +10,16 @@ use wgpu::CurrentSurfaceTexture;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
 
 use crate::audio::{Playback, Song};
-use crate::changes::Changes;
-use crate::dance::Options;
 use crate::game::Game;
 use crate::gpu::Gpu;
 use crate::launcher::{Launcher, Message, saved_settings};
 use crate::map::Map;
-use crate::render::{Scene, Stage};
+use crate::render::{Performance, Scene, Stage};
 use crate::settings::{Graphics, Settings};
 use crate::ui::{Align, Rect, Style, Ui, Weight, theme};
 
@@ -34,13 +32,8 @@ pub fn launch(map: Option<PathBuf>) -> Result<()> {
 
 /// Plays the map in a window until it ends or the window is closed. Graphics
 /// and audio settings are those chosen in the launcher.
-pub fn play(
-    map: Map,
-    options: Options,
-    changes: Changes,
-    game: Game,
-    show_hud: bool,
-) -> Result<()> {
+pub fn play(map: Map, performance: Performance, game: Game, show_hud: bool) -> Result<()> {
+    let changes = performance.changes;
     let song = Song::decode(map.audio)?;
     let mut stage = Stage::new(
         &map.notes,
@@ -48,10 +41,12 @@ pub fn play(
         song.duration_ms(),
         game.profile.clone(),
         game.note_colours()?,
-        options,
-        changes,
+        performance,
     );
     changes.check(stage.song_length_ms())?;
+    if let Some(mismatch) = stage.mismatch() {
+        eprintln!("{mismatch}");
+    }
     stage.show_hud = show_hud;
     run(Start::Play(Box::new(PlayOnly {
         title: map.title,
@@ -511,6 +506,16 @@ impl ApplicationHandler<Message> for App {
             && let Some(launcher) = &mut running.launcher
         {
             launcher.message(message, &running.display);
+        }
+    }
+
+    /// Each frame asks for the next one, but Windows can lose that while a file
+    /// is being dropped, so this makes sure that there is always another.
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        const CHECK: Duration = Duration::from_millis(10);
+        if let Some(running) = &self.running {
+            running.display.window.request_redraw();
+            event_loop.set_control_flow(ControlFlow::wait_duration(CHECK));
         }
     }
 

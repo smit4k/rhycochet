@@ -9,8 +9,7 @@ use super::stage::{Draw, Image, Vertex, View};
 use super::text::{ATLAS_SIZE, Typesetter};
 use super::{Stage, glow};
 use crate::game::{Game, Profile};
-
-const GRADE_IMAGE: &str = "Textures/Game/ratings/score_SS.png";
+use crate::judge::Grade;
 
 pub struct Renderer {
     typesetter: Typesetter,
@@ -97,7 +96,8 @@ struct Images {
     glow_trail: wgpu::BindGroup,
     glow_cursor: wgpu::BindGroup,
     glow_cursor_top: wgpu::BindGroup,
-    grade: wgpu::BindGroup,
+    /// In the same order as [`Grade::ALL`].
+    grades: Vec<wgpu::BindGroup>,
     backgrounds: Vec<wgpu::BindGroup>,
     background_sizes: Vec<Vec2>,
 }
@@ -114,7 +114,7 @@ impl Images {
             Image::GlowTrail => Some(&self.glow_trail),
             Image::GlowCursor => Some(&self.glow_cursor),
             Image::GlowCursorTop => Some(&self.glow_cursor_top),
-            Image::Grade => Some(&self.grade),
+            Image::Grade(grade) => self.grades.get(grade as usize),
             Image::Background(i) => self.backgrounds.get(i),
         }
     }
@@ -210,7 +210,10 @@ impl Renderer {
             glow_trail: upload(glow::trail_image()),
             glow_cursor: upload(glow::cursor_image()),
             glow_cursor_top: upload(glow::cursor_top_image()),
-            grade: load(GRADE_IMAGE)?,
+            grades: Grade::ALL
+                .iter()
+                .map(|grade| load(&format!("Textures/Game/ratings/score_{grade:?}.png")))
+                .collect::<Result<_>>()?,
             backgrounds,
             background_sizes,
         };

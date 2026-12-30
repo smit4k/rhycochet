@@ -21,13 +21,14 @@ use winit::window::Window;
 use crate::app::Display;
 use crate::audio::Song;
 use crate::changes::Changes;
-use crate::dance::Options;
+use crate::dance::{Options, Style};
 use crate::game::{Game, GameFiles, Profile};
 use crate::library::{self, Entry};
 use crate::map::Map;
 use crate::record::{self, Job, Recording};
 use crate::render::renderer::Renderer;
-use crate::render::{Scene, Stage};
+use crate::render::{Performance, Scene, Stage};
+use crate::replay::{self, Replay, Score};
 use crate::settings::{Settings, Video};
 use crate::ui::Ui;
 use crate::ui::theme::BACKGROUND;
@@ -108,6 +109,9 @@ enum Action {
     SetLook(Look),
     ToggleHud,
     SetDance(Options),
+    /// Stops watching a replay, if there is one.
+    Dance(Style),
+    Watch(Watching),
     SetChanges(Changes),
     SetSettings(Settings),
     RemoveMapsFolder,
@@ -135,7 +139,16 @@ enum Menu {
     Style,
     Cursor,
     Mods,
+    Replay,
     Mode,
+}
+
+/// Where the replay being shown is from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Watching {
+    /// By its number.
+    Score(i64),
+    Opened,
 }
 
 /// The map being shown.
@@ -148,6 +161,12 @@ struct Selected {
     changed_song: Option<(Changes, Song)>,
     /// What is being made at the moment, which stops if this is dropped.
     changing: Option<(Changes, Arc<()>)>,
+    /// The player's own, newest first.
+    scores: Vec<Score>,
+    /// From a file that was opened.
+    opened_replay: Option<Arc<Replay>>,
+    /// The one to show instead of a dance.
+    replay: Option<(Watching, Arc<Replay>)>,
     since: Instant,
 }
 
@@ -206,6 +225,8 @@ pub struct Launcher {
     animation: view::Animation,
     /// What is open, and where its bottom left is.
     menu: Option<(Menu, Vec2)>,
+    /// How far down it is, if it is too long to show all of it.
+    menu_scroll: f32,
     /// Which end of the part to play is being dragged.
     dragged_end: Option<usize>,
     /// The page of the settings that is open.
@@ -244,6 +265,7 @@ impl Launcher {
             dragging_file: false,
             animation: view::Animation::new(&saved),
             menu: None,
+            menu_scroll: 0.0,
             dragged_end: None,
             tab: None,
             sample_counts: display.gpu.sample_counts.clone(),
@@ -392,8 +414,11 @@ impl Launcher {
                     song_ms,
                     game.profile.clone(),
                     game.note_colours()?,
-                    self.saved.dance,
-                    self.saved.changes,
+                    Performance {
+                        options: self.saved.dance,
+                        changes: self.changes(),
+                        replay: selected.replay.as_ref().map(|(_, replay)| replay.clone()),
+                    },
                 );
                 stage.show_hud = self.saved.show_hud;
                 Some(stage)
@@ -402,8 +427,75 @@ impl Launcher {
         })
     }
 
+    fn replay(&self) -> Option<&Replay> {
+        let (_, replay) = self.selected.as_ref()?.replay.as_ref()?;
+        Some(replay)
+    }
+
+    /// How the selected map is played, which replays mostly decide themselves.
+    fn changes(&self) -> Changes {
+        let chosen = self.saved.changes;
+        self.replay()
+            .map_or(chosen, |replay| replay.changes(chosen))
+    }
+
+    fn watch(&mut self, watching: Watching) -> Result<()> {
+        self.error = None;
+        let replay = match watching {
+            Watching::Score(id) => Arc::new(Replay::load(id)?),
+            Watching::Opened => {
+                let selected = self.selected.as_ref().context("no map is selected")?;
+                let opened = selected.opened_replay.clone();
+                opened.context("there is no replay to watch")?
+            }
+        };
+        self.set_replay(Some((watching, replay)))?;
+        if let Some(mismatch) = self.stage.as_ref().and_then(Stage::mismatch) {
+            self.error = Some(mismatch);
+        }
+        Ok(())
+    }
+
+    fn set_replay(&mut self, replay: Option<(Watching, Arc<Replay>)>) -> Result<()> {
+        self.play_when_ready = false;
+        if let Some(selected) = &mut self.selected {
+            selected.replay = replay;
+            selected.since = Instant::now();
+        }
+        self.update_stage()
+    }
+
+    fn dance(&mut self, style: Style) -> Result<()> {
+        self.set_dance(Options {
+            style,
+            ..self.saved.dance
+        });
+        if self.replay().is_some() {
+            self.error = None;
+            self.set_replay(None)?;
+        }
+        Ok(())
+    }
+
+    fn set_dance(&mut self, options: Options) {
+        self.saved.dance = options;
+        self.unsaved = true;
+        if let Some(stage) = &mut self.stage {
+            stage.set_options(options);
+        }
+    }
+
     fn set_changes(&mut self, changes: Changes) -> Result<()> {
-        let previous = std::mem::replace(&mut self.saved.changes, changes);
+        let previous = self.changes();
+        self.saved.changes = if self.replay().is_some() {
+            Changes {
+                start_ms: changes.start_ms,
+                end_ms: changes.end_ms,
+                ..self.saved.changes
+            }
+        } else {
+            changes
+        };
         self.unsaved = true;
         self.play_when_ready = false;
         let playing_ms = self.preview_ms();
@@ -436,8 +528,9 @@ impl Launcher {
 
     /// The selected map's song, as it will be played.
     fn song(&mut self) -> Result<Song> {
+        let changes = self.changes();
         let selected = self.selected.as_mut().context("no map is selected")?;
-        let song = selected.changed_song(self.saved.changes, &self.proxy);
+        let song = selected.changed_song(changes, &self.proxy);
         song.cloned().context("the song isn't ready")
     }
 
@@ -496,6 +589,10 @@ impl Launcher {
             .cloned()
             .unwrap_or_else(|| Entry::from_map(path, &map));
         let audio = map.audio.take();
+        // They are listed every time, as there could be a new one. Without the
+        // game's data there just aren't any.
+        let mut scores = replay::scores().unwrap_or_default();
+        scores.retain(|score| score.is_for(path, &map.id));
         // It only stops when we do, so this can't fail.
         let _ = self.decoder.send((path.to_owned(), audio));
         self.selected = Some(Selected {
@@ -504,6 +601,9 @@ impl Launcher {
             song: None,
             changed_song: None,
             changing: None,
+            scores,
+            opened_replay: None,
+            replay: None,
             since: Instant::now(),
         });
         // These were for the previous map.
@@ -524,22 +624,49 @@ impl Launcher {
         }
     }
 
-    /// Opens a file from anywhere, whether a map or settings.
+    /// Opens a map or replay from anywhere.
     fn open(&mut self, path: &Path) {
-        let result = self.select(path);
-        match (result, &self.selected) {
-            (Ok(()), Some(selected)) => {
-                let entry = selected.entry.clone();
-                if !self.library.iter().any(|other| other.path == path) {
-                    self.saved.add_opened(entry);
-                    self.saved.save();
-                }
-                self.query.clear();
-                self.search();
+        let result = if replay::is_replay(path) {
+            self.open_replay(path)
+        } else {
+            self.open_map(path)
+        };
+        if let Err(error) = result {
+            self.show_error(&error);
+        }
+    }
+
+    fn open_map(&mut self, path: &Path) -> Result<()> {
+        self.select(path)?;
+        if let Some(selected) = &self.selected
+            && !self.library.iter().any(|other| other.path == path)
+        {
+            self.saved.add_opened(selected.entry.clone());
+            self.saved.save();
+        }
+        self.query.clear();
+        self.search();
+        Ok(())
+    }
+
+    /// Shows a replay on its map, which has to be one that the player has.
+    fn open_replay(&mut self, path: &Path) -> Result<()> {
+        let replay = Replay::read(path)?;
+        let selected = self.selected.as_ref();
+        // It might only be selected, and not in the game's library.
+        let is_selected = selected
+            .is_some_and(|selected| !replay.map_id.is_empty() && selected.map.id == replay.map_id);
+        match replay.map() {
+            Ok(map) if selected.is_none_or(|selected| selected.entry.path != map) => {
+                self.open_map(&map)?;
             }
-            (Err(error), _) => self.show_error(&error),
+            Err(error) if !is_selected => return Err(error),
             _ => {}
         }
+        if let Some(selected) = &mut self.selected {
+            selected.opened_replay = Some(Arc::new(replay));
+        }
+        self.watch(Watching::Opened)
     }
 
     pub fn dropped(&mut self, path: &Path, display: &Display) {
@@ -723,13 +850,11 @@ impl Launcher {
                 self.update_stage()
             }
             Some(Action::SetDance(options)) => {
-                self.saved.dance = options;
-                self.unsaved = true;
-                if let Some(stage) = &mut self.stage {
-                    stage.set_options(options);
-                }
+                self.set_dance(options);
                 Ok(())
             }
+            Some(Action::Dance(style)) => self.dance(style),
+            Some(Action::Watch(watching)) => self.watch(watching),
             Some(Action::SetChanges(changes)) => self.set_changes(changes),
             Some(Action::SetSettings(settings)) => self.set_settings(settings, display),
             Some(Action::RemoveMapsFolder) => {
@@ -857,8 +982,8 @@ fn pick_file(pick: Pick, window: &Window, proxy: EventLoopProxy<Message>) {
     let dialog = rfd::FileDialog::new().set_parent(window);
     let dialog = match pick {
         Pick::Map => dialog
-            .set_title("Open a map")
-            .add_filter("Rhythia maps", &["sspm", "rhc"]),
+            .set_title("Open a map or replay")
+            .add_filter("Rhythia maps and replays", &["sspm", "rhc", "rhr"]),
         Pick::Settings => dialog
             .set_title("Open Rhythia settings")
             .add_filter("Rhythia settings", &["json"]),

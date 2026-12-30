@@ -22,6 +22,8 @@ pub struct Note {
 
 #[derive(Debug, Clone)]
 pub struct Map {
+    /// What it calls itself, or empty if it isn't known.
+    pub id: String,
     /// Usually "Artist - Song".
     pub title: String,
     pub mappers: Vec<String>,
@@ -61,6 +63,7 @@ impl Map {
             None => None,
         };
         Ok(Self {
+            id: map.id,
             title: map.title,
             mappers: map.mappers,
             difficulty: map.difficulty,

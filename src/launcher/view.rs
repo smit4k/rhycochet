@@ -11,8 +11,8 @@ use super::widgets::{
     SMALL, STEPPER_WIDTH, SWITCH_WIDTH, range_slider, slider, stepper, switch, text_button,
     value_at,
 };
-use super::{Action, Launcher, Look, Menu, Mode, Pick};
-use crate::changes::{Changes, Mod, SPEEDS};
+use super::{Action, Launcher, Look, Menu, Mode, Pick, Watching};
+use crate::changes::{Changes, Mod, Mods, SPEEDS};
 use crate::dance::{self, Cursor, MAX_CURSORS, Options};
 use crate::library::Entry;
 use crate::settings::name;
@@ -29,6 +29,9 @@ const CONTROLS_HEIGHT: f32 = 146.0;
 /// How far each row of controls is from the top of them all.
 const CONTROL_ROWS: [f32; 3] = [32.0, 74.0, 116.0];
 const MENU_WIDTH: f32 = 300.0;
+const REPLAY_MENU_WIDTH: f32 = 380.0;
+/// Menus with more than this many choices have to be scrolled.
+const MENU_ROWS: usize = 10;
 /// How tall the panel for a recording is.
 const RECORDING_HEIGHT: f32 = 44.0;
 const MENU_ROW_HEIGHT: f32 = 28.0;
@@ -123,7 +126,7 @@ impl Launcher {
             ui.fill(window, 0.0, BACKGROUND.with_w(0.85));
             ui.outline(window.shrink(12.0), 8.0, MUTED);
             let style = Style::new(15.0, Weight::SemiBold, TEXT);
-            let text = "Drop a map or Rhythia settings";
+            let text = "Drop a map, replay or Rhythia settings";
             ui.text(
                 text,
                 size.x / 2.0,
@@ -413,15 +416,16 @@ impl Launcher {
 
         let mut action = None;
         let options = self.saved.dance;
+        let is_replay = self.replay().is_some();
+        let style_name = if is_replay {
+            "Replay".to_owned()
+        } else {
+            title(options.style)
+        };
         let y = area.min.y + CONTROL_ROWS[0];
         let mut x = area.min.x + PADDING;
         for (menu, label, chosen, all) in [
-            (
-                Menu::Style,
-                "Dance",
-                title(options.style),
-                titles::<dance::Style>(),
-            ),
+            (Menu::Style, "Dance", style_name, titles::<dance::Style>()),
             (
                 Menu::Cursor,
                 "Cursor",
@@ -466,7 +470,14 @@ impl Launcher {
             let label_width = ui.width(label, SMALL);
             ui.text(label, x, y, Align::Left, label_width + 1.0, SMALL);
             let left = x + label_width + 8.0;
-            if let Some(value) = stepper(ui, left, y, value, 1..=MAX_CURSORS) {
+            // There is only one cursor in a replay.
+            let is_fixed = is_replay && label == "Tag";
+            let (value, most) = if is_fixed {
+                (1, 1)
+            } else {
+                (value, MAX_CURSORS)
+            };
+            if let Some(value) = stepper(ui, left, y, value, 1..=most) {
                 action = Some(Action::SetDance(match label {
                     "Tag" => Options {
                         tag: value,
@@ -517,6 +528,7 @@ impl Launcher {
         ui.text("▼", button.max.x - 10.0, y, Align::Right, 12.0, style);
         if response.clicked {
             self.menu = Some((menu, Vec2::new(x, y - 20.0)));
+            self.menu_scroll = 0.0;
         }
         button.max.x
     }
@@ -524,7 +536,9 @@ impl Launcher {
     /// The second row of controls, for how the map is played.
     fn view_changes(&mut self, ui: &mut Ui, area: Rect) -> Option<Action> {
         let mut action = None;
-        let changes = self.saved.changes;
+        let changes = self.changes();
+        // These are part of the replay.
+        let is_replay = self.replay().is_some();
         let y = area.min.y + CONTROL_ROWS[1];
         let mut x = area.min.x + PADDING;
 
@@ -536,6 +550,9 @@ impl Launcher {
         };
         let all = titles::<Mod>();
         x = self.view_dropdown(ui, Menu::Mods, Vec2::new(x, y), "Mods", &chosen, &all) + 16.0;
+        if is_replay && matches!(self.menu, Some((Menu::Mods, _))) {
+            self.menu = None;
+        }
 
         let value_style = Style {
             colour: TEXT,
@@ -547,7 +564,7 @@ impl Launcher {
             ui.text(label, x, y, Align::Left, label_width + 1.0, SMALL);
             let left = x + label_width + 10.0;
             let part = (value - slowest) / (fastest - slowest);
-            if let Some(part) = slider(ui, left, y, SLIDER_WIDTH, Some(part)) {
+            if let Some(part) = slider(ui, left, y, SLIDER_WIDTH, (!is_replay).then_some(part)) {
                 let value = value_at(part, slowest..fastest, 1.0);
                 let value = (value * 20.0).round() / 20.0;
                 let changed = match label {
@@ -604,25 +621,47 @@ impl Launcher {
     fn view_menu(&mut self, ui: &mut Ui, menu: Menu, corner: Vec2) -> Option<Action> {
         let options = self.saved.dance;
         let choices = match menu {
-            Menu::Style => choices(options.style, |style| {
-                Action::SetDance(Options { style, ..options })
-            }),
+            Menu::Style => {
+                let mut choices = choices(options.style, Action::Dance);
+                for choice in &mut choices {
+                    choice.chosen &= self.replay().is_none();
+                }
+                choices
+            }
             Menu::Cursor => choices(options.cursor, |cursor| {
                 Action::SetDance(Options { cursor, ..options })
             }),
             Menu::Mods => mod_choices(self.saved.changes),
+            Menu::Replay => self.replay_choices(),
             Menu::Mode => choices(self.saved.mode, Action::SetMode),
         };
         let widths = choices.iter().map(|choice| ui.width(&choice.title, SMALL));
         let title_width = widths.fold(58.0, f32::max) + 16.0;
-        let height = choices.len() as f32 * MENU_ROW_HEIGHT + 8.0;
-        let area = Rect::new(corner.x, corner.y - height, MENU_WIDTH, height);
+        let menu_width = match menu {
+            Menu::Replay => REPLAY_MENU_WIDTH,
+            _ => MENU_WIDTH,
+        };
+        let rows = choices.len().min(MENU_ROWS);
+        let height = rows as f32 * MENU_ROW_HEIGHT + 8.0;
+        let area = Rect::new(corner.x, corner.y - height, menu_width, height);
+        let hidden = choices.len() - rows;
+        self.menu_scroll += ui.mouse.scroll;
+        let furthest = hidden as f32 * MENU_ROW_HEIGHT;
+        self.menu_scroll = self.menu_scroll.clamp(0.0, furthest);
+        // It is always at a whole row.
+        let first = (self.menu_scroll / MENU_ROW_HEIGHT).round() as usize;
         ui.fill(area, 8.0, PANEL);
         ui.outline(area, 8.0, SEGMENT);
         let mut action = None;
-        for (i, choice) in choices.into_iter().enumerate() {
+        if hidden > 0 {
+            let track = height - 8.0;
+            let length = track * rows as f32 / choices.len() as f32;
+            let top = area.min.y + 4.0 + (track - length) * first as f32 / hidden as f32;
+            ui.fill(Rect::new(area.max.x - 5.0, top, 3.0, length), 1.5, SEGMENT);
+        }
+        for (i, choice) in choices.into_iter().skip(first).take(rows).enumerate() {
             let top = area.min.y + 4.0 + i as f32 * MENU_ROW_HEIGHT;
-            let row = Rect::new(area.min.x + 4.0, top, MENU_WIDTH - 8.0, MENU_ROW_HEIGHT);
+            let row = Rect::new(area.min.x + 4.0, top, menu_width - 12.0, MENU_ROW_HEIGHT);
             let response = ui.button(row, row);
             if choice.chosen {
                 ui.fill(row, 6.0, SEGMENT);
@@ -651,6 +690,53 @@ impl Launcher {
             self.menu = None;
         }
         action
+    }
+
+    /// The player's scores on the selected map, and a way back from them.
+    fn replay_choices(&self) -> Vec<Choice> {
+        let Some(selected) = &self.selected else {
+            return Vec::new();
+        };
+        let watched = selected.replay.as_ref().map(|(id, _)| *id);
+        let none = Choice {
+            title: "None".to_owned(),
+            help: "Dance instead".to_owned(),
+            chosen: watched.is_none(),
+            action: Action::Dance(self.saved.dance.style),
+        };
+        let details = |misses: u32, speed: f32, mods: Mods, passed: bool| {
+            let mut details = vec![format!("{misses} missed")];
+            if speed != 1.0 {
+                details.push(format!("{speed:.2}×"));
+            }
+            details.extend(mods.iter().map(title));
+            if !passed {
+                details.push("Failed".to_owned());
+            }
+            details
+        };
+        let opened = selected.opened_replay.as_ref().map(|replay| {
+            let passed = replay.failed_ms.is_none();
+            let mut details = details(replay.misses, replay.speed, replay.mods, passed);
+            details.push(replay.player.clone());
+            Choice {
+                title: format!("{:.2}%", replay.accuracy),
+                help: details.join("   "),
+                chosen: watched == Some(Watching::Opened),
+                action: Action::Watch(Watching::Opened),
+            }
+        });
+        let scores = selected.scores.iter().map(|score| {
+            let mut details = details(score.misses, score.speed, score.mods, score.passed);
+            details.push(score.played_at.clone());
+            Choice {
+                title: format!("{:.2}%", score.accuracy),
+                help: details.join("   "),
+                chosen: watched == Some(Watching::Score(score.id)),
+                action: Action::Watch(Watching::Score(score.id)),
+            }
+        });
+        std::iter::once(none).chain(opened).chain(scores).collect()
     }
 
     fn view_controls(&mut self, ui: &mut Ui, area: Rect, seconds: f32) -> Option<Action> {
@@ -726,6 +812,31 @@ impl Launcher {
         let on = &mut self.animation.hud;
         approach(on, f32::from(self.saved.show_hud), seconds);
         switch(ui, left, y, *on);
+
+        x = left + SWITCH_WIDTH + 20.0;
+        let selected = self.selected.as_ref();
+        let has_replays = selected.is_some_and(|selected| {
+            !selected.scores.is_empty() || selected.opened_replay.is_some()
+        });
+        if has_replays {
+            let watched = selected.and_then(|selected| {
+                let (watching, replay) = selected.replay.as_ref()?;
+                let details = match watching {
+                    Watching::Opened => &replay.player,
+                    Watching::Score(id) => {
+                        let score = selected.scores.iter().find(|score| score.id == *id)?;
+                        score.played_at.split(' ').next()?
+                    }
+                };
+                Some(format!("{:.2}%  {details}", replay.accuracy))
+            });
+            let chosen = watched.unwrap_or_else(|| "None".to_owned());
+            let longest = ["100.00%  2026-10-20".to_owned()];
+            let corner = Vec2::new(x, y);
+            self.view_dropdown(ui, Menu::Replay, corner, "Replay", &chosen, &longest);
+        } else if selected.is_some() {
+            ui.text("No replays", x, y, Align::Left, 100.0, SMALL);
+        }
 
         // The one button that stands out, with a menu for what it does.
         let whole = Rect::new(area.max.x - PADDING - 144.0, y - 18.0, 144.0, 36.0);

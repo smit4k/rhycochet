@@ -16,6 +16,7 @@ const NOTE_LENGTH: usize = 12;
 /// What the game knows about a map, other than its notes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Description {
+    pub id: String,
     pub title: String,
     pub mappers: Vec<String>,
     /// From 1 for the easiest to 5, or 0 if it isn't known.
@@ -52,6 +53,7 @@ pub fn parse_description(bytes: &[u8]) -> Result<Description> {
     let difficulty = difficulty.and_then(|id| id.try_into().ok()).unwrap_or(0);
     let mappers = json["Mappers"].as_array().into_iter().flatten();
     Ok(Description {
+        id: text("LegacyId").unwrap_or_default(),
         title: text("Title").or(text("SongName")).unwrap_or_default(),
         mappers: mappers
             .filter_map(Value::as_str)

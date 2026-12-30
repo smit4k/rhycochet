@@ -56,21 +56,10 @@ pub enum Quality {
     /// The smallest files
     Low,
     /// Hard to tell from the original
+    #[default]
     Medium,
     /// The largest files
-    #[default]
     High,
-}
-
-impl Quality {
-    /// As for x264's CRF, where lower is better.
-    pub fn level(self) -> &'static str {
-        match self {
-            Self::Low => "23",
-            Self::Medium => "18",
-            Self::High => "14",
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, ValueEnum)]

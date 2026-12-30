@@ -16,7 +16,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use crate::audio::{LEAD_IN, Song};
 use crate::gpu::Gpu;
 use crate::render::Scene;
-use crate::settings::{Encoder, Video};
+use crate::settings::{Encoder, Quality, Video};
 
 /// How many frames can be on their way back from the GPU, so that it always has
 /// something to do.
@@ -135,10 +135,10 @@ impl Recording {
             .args(["-colorspace", "bt709", "-color_primaries", "bt709"])
             .args(["-color_trc", "bt709", "-color_range", "tv"]);
         command.args(match self.video.encoder {
-            Encoder::Cpu => encoder_arguments("libx264", self.video.quality.level()),
+            Encoder::Cpu => encoder_arguments("libx264", self.video.quality),
             Encoder::Gpu => {
                 let encoder = gpu_encoder(&self.ffmpeg)?;
-                encoder_arguments(encoder, self.video.quality.level())
+                encoder_arguments(encoder, self.video.quality)
             }
         });
         // So that it can start playing before all of it is downloaded.
@@ -341,11 +341,22 @@ impl Drop for Temporary {
     }
 }
 
-/// `level` is as for x264's CRF. The others have something close to it.
-fn encoder_arguments(encoder: &'static str, level: &'static str) -> Vec<&'static str> {
+/// Lower levels are better. The same one means something different to each
+/// encoder, so high quality is about what danser-go uses for them by default.
+fn encoder_arguments(encoder: &'static str, quality: Quality) -> Vec<&'static str> {
+    let [low, medium, high] = match encoder {
+        "h264_nvenc" => ["28", "25", "22"],
+        "h264_amf" => ["26", "23", "20"],
+        _ => ["23", "18", "14"],
+    };
+    let level = match quality {
+        Quality::Low => low,
+        Quality::Medium => medium,
+        Quality::High => high,
+    };
     let mut arguments = vec!["-c:v", encoder];
     arguments.extend(match encoder {
-        "h264_nvenc" => vec!["-preset", "p5", "-rc", "vbr", "-cq", level, "-b:v", "0"],
+        "h264_nvenc" => vec!["-preset", "p7", "-rc", "vbr", "-cq", level, "-b:v", "0"],
         "h264_amf" => vec![
             "-quality", "quality", "-rc", "cqp", "-qp_i", level, "-qp_p", level, "-qp_b", level,
         ],

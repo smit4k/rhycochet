@@ -71,6 +71,14 @@ pub fn waypoints(notes: &[Note], end_ms: f64) -> Vec<Waypoint> {
     points
 }
 
+/// When there is nothing to play for a while.
+pub fn pauses(points: &[Waypoint]) -> Vec<[f64; 2]> {
+    let times = points.windows(2).map(|p| [p[0].time_ms, p[1].time_ms]);
+    times
+        .filter(|[start, end]| end - start > PAUSE_MS)
+        .collect()
+}
+
 pub struct Curve {
     pub start_ms: f64,
     pub end_ms: f64,
@@ -218,23 +226,19 @@ fn random(seed: f64) -> f32 {
 /// off its borders.
 pub struct Path {
     curves: Vec<Curve>,
-    scale: f32,
 }
 
 impl Path {
-    pub fn new(mut curves: Vec<Curve>) -> Self {
+    /// `pauses` are those in the whole map, as others can be playing the notes
+    /// in between those that this is for.
+    pub fn new(mut curves: Vec<Curve>, pauses: &[[f64; 2]]) -> Self {
         for curve in &mut curves {
-            if curve.end_ms - curve.start_ms > PAUSE_MS {
+            let is_pause = |&[start, end]: &[f64; 2]| start < curve.end_ms && end > curve.start_ms;
+            if curve.end_ms - curve.start_ms > PAUSE_MS && pauses.iter().any(is_pause) {
                 curve.pause();
             }
         }
-        Self { curves, scale: 1.0 }
-    }
-
-    /// Makes the whole path larger, along with its borders.
-    pub fn scaled(mut self, scale: f32) -> Self {
-        self.scale *= scale;
-        self
+        Self { curves }
     }
 }
 
@@ -243,7 +247,7 @@ impl Mover for Path {
     fn position(&self, time_ms: f64) -> Vec2 {
         let next = self.curves.partition_point(|c| c.end_ms <= time_ms);
         let curve = self.curves.get(next).or(self.curves.last());
-        curve.map_or(Vec2::ZERO, |curve| from_pixels(curve.position(time_ms))) * self.scale
+        curve.map_or(Vec2::ZERO, |curve| from_pixels(curve.position(time_ms)))
     }
 }
 

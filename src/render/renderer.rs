@@ -1,11 +1,11 @@
 use anyhow::{Context, Result};
 use bytemuck::Pod;
-use glam::Vec2;
 use glam::camera::rh::proj::directx::perspective;
+use glam::{Mat4, Vec2, Vec3};
 use image::RgbaImage;
 use image::imageops::{self, FilterType};
 
-use super::stage::{Image, Vertex, View};
+use super::stage::{Draw, Image, Vertex, View};
 use super::text::{ATLAS_SIZE, Typesetter};
 use super::{Stage, glow};
 use crate::game::{Game, Profile};
@@ -21,10 +21,71 @@ pub struct Renderer {
     images: Images,
     glyphs: wgpu::Texture,
     vertices: DynamicBuffer,
+    format: wgpu::TextureFormat,
     /// For smooth edges. If this is 1 then nothing is multisampled.
     samples: u32,
     /// Remade whenever the size of the target changes.
     multisampled: Option<wgpu::Texture>,
+    layers: Layers,
+}
+
+/// For adding cursors to each other, which is done like danser-go does.
+struct Layers {
+    /// Draws a cursor by itself.
+    draw: wgpu::RenderPipeline,
+    /// Adds it to the others.
+    add: wgpu::RenderPipeline,
+    /// Puts them all on top of the picture.
+    finish: wgpu::RenderPipeline,
+    image_layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    /// Only made if they are needed, and when the size of the target changes.
+    textures: Option<LayerTextures>,
+}
+
+struct LayerTextures {
+    size: wgpu::Extent3d,
+    /// One cursor, and all of them.
+    views: [wgpu::TextureView; 2],
+    bind_groups: [wgpu::BindGroup; 2],
+}
+
+impl Layers {
+    fn textures(
+        &mut self,
+        device: &wgpu::Device,
+        size: wgpu::Extent3d,
+        format: wgpu::TextureFormat,
+    ) -> &LayerTextures {
+        let textures = match self.textures.take() {
+            Some(textures) if textures.size == size => textures,
+            _ => {
+                let views = [(); 2].map(|()| {
+                    let texture = device.create_texture(&wgpu::TextureDescriptor {
+                        label: Some("cursors"),
+                        size,
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format,
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                            | wgpu::TextureUsages::TEXTURE_BINDING,
+                        texture_binding_view_dimension: None,
+                        view_formats: &[],
+                    });
+                    texture.create_view(&Default::default())
+                });
+                let bind = |view| bind_image(device, &self.image_layout, view, &self.sampler);
+                let bind_groups = views.each_ref().map(bind);
+                LayerTextures {
+                    size,
+                    views,
+                    bind_groups,
+                }
+            }
+        };
+        self.textures.insert(textures)
+    }
 }
 
 struct Images {
@@ -122,22 +183,8 @@ impl Renderer {
             ..Default::default()
         });
         let bind = |texture: &wgpu::Texture| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: None,
-                layout: &image_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(
-                            &texture.create_view(&Default::default()),
-                        ),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&sampler),
-                    },
-                ],
-            })
+            let view = texture.create_view(&Default::default());
+            bind_image(device, &image_layout, &view, &sampler)
         };
         let upload = |image| bind(&upload_image(device, queue, image));
         let load = |name: &str| -> Result<_> { Ok(upload(load_image(device, game, name)?)) };
@@ -175,13 +222,33 @@ impl Renderer {
             immediate_size: 0,
         });
         let shader = device.create_shader_module(wgpu::include_wgsl!("shader.wgsl"));
-        let pipeline =
-            |fragment| create_pipeline(device, format, samples, &layout, &shader, fragment);
+        let pipeline = |fragment, samples, blend| {
+            create_pipeline(device, format, samples, &layout, &shader, fragment, blend)
+        };
+        const NORMAL: wgpu::BlendState = wgpu::BlendState::ALPHA_BLENDING;
+        let add = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::SrcAlpha,
+            dst_factor: wgpu::BlendFactor::One,
+            operation: wgpu::BlendOperation::Add,
+        };
+        let add = wgpu::BlendState {
+            color: add,
+            alpha: add,
+        };
+        let on_top = wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING;
         Ok(Self {
             typesetter: Typesetter::new(vec![Box::new(font)], Vec::new())
                 .with_context(|| format!("could not use {}", profile.font))?,
-            textured: pipeline("textured"),
-            plain: pipeline("plain"),
+            textured: pipeline("textured", samples, NORMAL),
+            plain: pipeline("plain", samples, NORMAL),
+            layers: Layers {
+                draw: pipeline("textured", 1, NORMAL),
+                add: pipeline("copy", 1, add),
+                finish: pipeline("copy", 1, on_top),
+                image_layout,
+                sampler,
+                textures: None,
+            },
             projection_bind_group: device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("projection"),
                 layout: &projection_layout,
@@ -194,6 +261,7 @@ impl Renderer {
             images,
             glyphs,
             vertices: DynamicBuffer::new(device),
+            format,
             samples,
             multisampled: None,
         })
@@ -239,6 +307,7 @@ impl Renderer {
         let projection = perspective(stage.vertical_fov(), view.width / view.height, 0.05, 1000.0);
         queue.write_buffer(&self.projection, 0, bytemuck::bytes_of(&projection));
 
+        let size = target.size();
         let target = target.create_view(&Default::default());
         let multisampled = multisampled.create_view(&Default::default());
         let (view, resolve_target, store) = if self.samples > 1 {
@@ -248,19 +317,8 @@ impl Renderer {
         };
         let [r, g, b] = stage.background_colour().as_dvec3().to_array();
         let mut encoder = device.create_command_encoder(&Default::default());
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: None,
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view,
-                depth_slice: None,
-                resolve_target,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a: 1.0 }),
-                    store,
-                },
-            })],
-            ..Default::default()
-        });
+        let background = wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a: 1.0 });
+        let mut pass = begin_pass(&mut encoder, view, resolve_target, background, store);
         pass.set_bind_group(0, &self.projection_bind_group, &[]);
         pass.set_vertex_buffer(0, self.vertices.buffer.slice(..));
         for draw in frame.draws {
@@ -275,8 +333,131 @@ impl Renderer {
             pass.draw(draw.vertices, 0..1);
         }
         drop(pass);
+        if !frame.glowing.is_empty() {
+            let area = |draws: &[Draw]| screen_area(draws, &frame.vertices, &projection, size);
+            let areas = frame.glowing.iter().map(|draws| area(draws));
+            let areas: Vec<_> = areas.collect();
+            self.draw_glowing(device, &mut encoder, &target, size, &frame.glowing, &areas);
+        }
         queue.submit([encoder.finish()]);
     }
+
+    /// Adds cursors to each other, and then puts them on top of `target`.
+    /// `areas` are the parts of the screen that each is in.
+    fn draw_glowing(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        size: wgpu::Extent3d,
+        cursors: &[Vec<Draw>],
+        areas: &[[u32; 4]],
+    ) {
+        let format = self.format;
+        let textures = self.layers.textures(device, size, format);
+        let [one, all] = &textures.views;
+        let [one_image, all_images] = textures.bind_groups.clone();
+        let (one, all) = (one.clone(), all.clone());
+        let clear = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
+        let store = wgpu::StoreOp::Store;
+        let copy = |pass: &mut wgpu::RenderPass, pipeline, image| {
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &self.projection_bind_group, &[]);
+            pass.set_bind_group(1, image, &[]);
+            pass.draw(0..3, 0..1);
+        };
+        for (i, (draws, &[x, y, width, height])) in cursors.iter().zip(areas).enumerate() {
+            let mut pass = begin_pass(encoder, &one, None, clear, store);
+            pass.set_pipeline(&self.layers.draw);
+            pass.set_bind_group(0, &self.projection_bind_group, &[]);
+            pass.set_vertex_buffer(0, self.vertices.buffer.slice(..));
+            for draw in draws {
+                let image = self.images.get(draw.image);
+                pass.set_bind_group(1, image.unwrap_or(&self.images.glyphs), &[]);
+                pass.draw(draw.vertices.clone(), 0..1);
+            }
+            drop(pass);
+
+            let load = if i == 0 { clear } else { wgpu::LoadOp::Load };
+            let mut pass = begin_pass(encoder, &all, None, load, store);
+            if width > 0 && height > 0 {
+                pass.set_scissor_rect(x, y, width, height);
+                copy(&mut pass, &self.layers.add, &one_image);
+            }
+        }
+        let mut pass = begin_pass(encoder, target, None, wgpu::LoadOp::Load, store);
+        copy(&mut pass, &self.layers.finish, &all_images);
+    }
+}
+
+fn begin_pass<'a>(
+    encoder: &'a mut wgpu::CommandEncoder,
+    view: &wgpu::TextureView,
+    resolve_target: Option<&wgpu::TextureView>,
+    load: wgpu::LoadOp<wgpu::Color>,
+    store: wgpu::StoreOp,
+) -> wgpu::RenderPass<'a> {
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: None,
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target,
+            ops: wgpu::Operations { load, store },
+        })],
+        ..Default::default()
+    })
+}
+
+/// The part of the screen that something is in, as its left, top, width and
+/// height in pixels. It has to be the same distance from the camera everywhere.
+fn screen_area(
+    draws: &[Draw],
+    vertices: &[Vertex],
+    projection: &Mat4,
+    size: wgpu::Extent3d,
+) -> [u32; 4] {
+    let vertices = draws.iter().flat_map(|draw| {
+        let [start, end] = [draw.vertices.start, draw.vertices.end].map(|i| i as usize);
+        &vertices[start..end]
+    });
+    let (mut min, mut max) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+    for vertex in vertices {
+        let position = Vec3::from(vertex.position);
+        (min, max) = (min.min(position), max.max(position));
+    }
+    if !min.is_finite() {
+        return [0; 4];
+    }
+    let size = Vec2::new(size.width as f32, size.height as f32);
+    let [a, b] = [min, max].map(|corner| {
+        let screen = projection.project_point3(corner).truncate();
+        ((screen * Vec2::new(0.5, -0.5) + 0.5) * size).clamp(Vec2::ZERO, size)
+    });
+    let (start, end) = (a.min(b).floor(), a.max(b).ceil());
+    [start.x, start.y, end.x - start.x, end.y - start.y].map(|v| v as u32)
+}
+
+fn bind_image(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    view: &wgpu::TextureView,
+    sampler: &wgpu::Sampler,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    })
 }
 
 fn create_pipeline(
@@ -286,21 +467,28 @@ fn create_pipeline(
     layout: &wgpu::PipelineLayout,
     shader: &wgpu::ShaderModule,
     fragment: &str,
+    blend: wgpu::BlendState,
 ) -> wgpu::RenderPipeline {
+    let buffers = [Some(wgpu::VertexBufferLayout {
+        array_stride: size_of::<Vertex>() as u64,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &wgpu::vertex_attr_array![
+            0 => Float32x3, 1 => Float32x2, 2 => Float32x4, 3 => Float32x3
+        ],
+    })];
+    // Copying doesn't need any.
+    let (vertex, buffers) = match fragment {
+        "copy" => ("cover", &[][..]),
+        _ => ("vertex", &buffers[..]),
+    };
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(fragment),
         layout: Some(layout),
         vertex: wgpu::VertexState {
             module: shader,
-            entry_point: Some("vertex"),
+            entry_point: Some(vertex),
             compilation_options: Default::default(),
-            buffers: &[Some(wgpu::VertexBufferLayout {
-                array_stride: size_of::<Vertex>() as u64,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &wgpu::vertex_attr_array![
-                    0 => Float32x3, 1 => Float32x2, 2 => Float32x4, 3 => Float32x3
-                ],
-            })],
+            buffers,
         },
         primitive: Default::default(),
         multisample: wgpu::MultisampleState {
@@ -314,7 +502,7 @@ fn create_pipeline(
             compilation_options: Default::default(),
             targets: &[Some(wgpu::ColorTargetState {
                 format,
-                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                blend: Some(blend),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
         }),

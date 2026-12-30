@@ -44,3 +44,14 @@ fn plain(in: Fragment) -> @location(0) vec4<f32> {
     let coverage = 1.0 - smoothstep(0.0, softness, distance);
     return vec4(in.colour.rgb, in.colour.a * coverage);
 }
+
+// Covers everything, for copying one whole texture onto another.
+@vertex
+fn cover(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    return vec4(f32(i & 1u) * 4.0 - 1.0, f32(i >> 1u) * 4.0 - 1.0, 0.0, 1.0);
+}
+
+@fragment
+fn copy(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    return textureLoad(image, vec2<i32>(position.xy), 0);
+}

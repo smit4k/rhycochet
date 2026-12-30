@@ -29,6 +29,8 @@ const HUE_SPEED: f64 = 8.0;
 /// In degrees per pixel or millisecond.
 const RAINBOW_SPEED: f64 = 0.18;
 const GRADIENT: f32 = 180.0;
+/// How different the colour of each cursor that shares the notes is.
+const TAG_HUE: f32 = -36.0;
 /// How different the colour of the outside of the trail is.
 const GLOW_HUE: f32 = -36.0;
 
@@ -57,6 +59,8 @@ const LAYERS: [Layer; 2] = [
 /// Where the cursor has been, so that its trail can be drawn at any time.
 pub struct Glow {
     pub options: Options,
+    /// Which of the cursors that share the notes this is.
+    index: usize,
     start_ms: f64,
     steps: Vec<Step>,
 }
@@ -77,7 +81,13 @@ pub struct Dot {
 }
 
 impl Glow {
-    pub fn new(options: Options, mover: &dyn Mover, start_ms: f64, end_ms: f64) -> Self {
+    pub fn new(
+        options: Options,
+        index: usize,
+        mover: &dyn Mover,
+        start_ms: f64,
+        end_ms: f64,
+    ) -> Self {
         let count = ((end_ms - start_ms).max(0.0) / STEP_MS).ceil() as usize + 1;
         let mut steps: Vec<Step> = Vec::with_capacity(count);
         for i in 0..count {
@@ -100,15 +110,17 @@ impl Glow {
         }
         Self {
             options,
+            index,
             start_ms,
             steps,
         }
     }
 
-    /// The colour of the cursor itself.
-    pub fn colour(&self, time_ms: f64) -> Vec3 {
+    /// The colour of the cursor itself. `copy` is which of its mirror images it
+    /// is for.
+    pub fn colour(&self, time_ms: f64, copy: usize) -> Vec3 {
         let now = self.now(time_ms);
-        colour(self.hue(time_ms, time_ms, now.distance, 1.0))
+        colour(self.hue(time_ms, time_ms, now.distance, 1.0) + self.hue_of(copy))
     }
 
     pub fn radius(&self) -> f32 {
@@ -116,7 +128,8 @@ impl Glow {
     }
 
     /// What the trail is made of, from back to front.
-    pub fn dots(&self, time_ms: f64) -> Vec<Dot> {
+    pub fn dots(&self, time_ms: f64, copy: usize) -> Vec<Dot> {
+        let hue_of_copy = self.hue_of(copy);
         let now = self.now(time_ms);
         if f64::from(now.trail) < SPACING {
             return Vec::new();
@@ -147,7 +160,7 @@ impl Glow {
             let along = ((distance - oldest) / f64::from(now.trail.max(1.0))) as f32;
             places.push((
                 before.position.lerp(after.position, part as f32),
-                self.hue(time_ms, then_ms, distance, along),
+                self.hue(time_ms, then_ms, distance, along) + hue_of_copy,
                 along,
             ));
         }
@@ -178,6 +191,13 @@ impl Glow {
             distance: before.distance.lerp(after.distance, part),
             trail: before.trail.lerp(after.trail, part as f32),
         }
+    }
+
+    /// How much a cursor's hue differs from the first one's. They are spread
+    /// evenly over the mirror images.
+    fn hue_of(&self, copy: usize) -> f32 {
+        let part = copy as f32 / self.options.mirror.max(1) as f32;
+        self.index as f32 * TAG_HUE + part * 360.0
     }
 
     /// The hue, in degrees, of where the cursor was `then_ms`.
@@ -262,13 +282,13 @@ mod tests {
             cursor,
             ..Options::default()
         };
-        Glow::new(options, &Moving, 0.0, 10_000.0)
+        Glow::new(options, 0, &Moving, 0.0, 10_000.0)
     }
 
     #[test]
     fn trail_follows_the_cursor_and_then_catches_up() {
         let glow = glow(Cursor::Solid);
-        let dots = glow.dots(4000.0);
+        let dots = glow.dots(4000.0, 0);
         // It settles on how far the cursor moves in the time to catch up.
         let expected = 1.28 * CATCH_UP_MS * 2.0;
         assert!(
@@ -286,9 +306,9 @@ mod tests {
             assert!(first.opacity < 0.01 && last.opacity == 1.0);
             assert!(first.radius < last.radius);
         }
-        assert!(glow.dots(5500.0).len() < dots.len() / 2);
-        assert!(glow.dots(9000.0).is_empty());
-        assert!(glow.dots(-100.0).is_empty() && glow.dots(1e6).is_empty());
+        assert!(glow.dots(5500.0, 0).len() < dots.len() / 2);
+        assert!(glow.dots(9000.0, 0).is_empty());
+        assert!(glow.dots(-100.0, 0).is_empty() && glow.dots(1e6, 0).is_empty());
     }
 
     #[test]
@@ -299,7 +319,11 @@ mod tests {
         assert_eq!(colour(60.0), Vec3::new(1.0, 1.0, 0.0));
 
         let hues = |cursor| {
-            let mut colours: Vec<_> = glow(cursor).dots(4000.0).iter().map(|d| d.colour).collect();
+            let mut colours: Vec<_> = glow(cursor)
+                .dots(4000.0, 0)
+                .iter()
+                .map(|d| d.colour)
+                .collect();
             colours.truncate(colours.len() / 2);
             colours.dedup();
             colours.len()
@@ -311,10 +335,27 @@ mod tests {
     }
 
     #[test]
+    fn every_cursor_has_its_own_colour() {
+        let options = Options {
+            tag: 2,
+            mirror: 3,
+            ..Options::default()
+        };
+        let [first, second] = [0, 1].map(|i| Glow::new(options, i, &Moving, 0.0, 5000.0));
+        assert_eq!(first.colour(0.0, 0), Vec3::X);
+        assert!(first.colour(0.0, 1).abs_diff_eq(Vec3::Y, 1e-3));
+        assert!(first.colour(0.0, 2).abs_diff_eq(Vec3::Z, 1e-3));
+        assert!(second.colour(0.0, 0).abs_diff_eq(colour(-36.0), 1e-3));
+        let dot = |copy| first.dots(4000.0, copy).last().unwrap().colour;
+        assert!(dot(1).abs_diff_eq(first.colour(4000.0, 1), 1e-2));
+        assert_ne!(dot(0), dot(1));
+    }
+
+    #[test]
     fn rainbow_stays_where_it_was_left() {
         let glow = glow(Cursor::Rainbow);
         let at = |time_ms: f64| {
-            let dots = glow.dots(time_ms);
+            let dots = glow.dots(time_ms, 0);
             let dot = dots.iter().find(|d| (d.position.x - 38.0).abs() < 0.004);
             dot.unwrap().colour
         };

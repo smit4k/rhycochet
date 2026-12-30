@@ -73,15 +73,6 @@ impl Mods {
         let all = Mod::value_variants().iter().copied();
         all.filter(move |&option| self.has(option))
     }
-
-    /// How much larger the grid is.
-    pub fn scale(self) -> f32 {
-        if self.has(Mod::HardRock) {
-            HARD_ROCK_SCALE
-        } else {
-            1.0
-        }
-    }
 }
 
 impl FromIterator<Mod> for Mods {
@@ -152,8 +143,7 @@ impl Changes {
         f64::from(self.start_ms) + played_ms * f64::from(self.speed)
     }
 
-    /// The notes that are played and how many were left out before them. They
-    /// still have to be scaled by [`Mods::scale`].
+    /// The notes that are played and how many were left out before them.
     pub fn notes(&self, notes: &[Note]) -> (Vec<Note>, usize) {
         let end_ms = self.end_ms.unwrap_or(u32::MAX);
         let start = notes.partition_point(|note| note.time_ms < self.start_ms);
@@ -161,9 +151,13 @@ impl Changes {
         let side = |flipped| if flipped { -1.0 } else { 1.0 };
         let both = self.mods.has(Mod::DoubleMirror);
         let sides = Vec2::new(side(both || self.mods.has(Mod::Mirror)), side(both));
+        // The borders stay where they are, but even the outer notes can still be
+        // hit from inside them.
+        let is_hard_rock = self.mods.has(Mod::HardRock);
+        let scale = if is_hard_rock { HARD_ROCK_SCALE } else { 1.0 };
         let played = notes[start..end.max(start)].iter().map(|note| Note {
             time_ms: self.played_ms(note.time_ms.into()).round() as u32,
-            position: note.position * sides,
+            position: note.position * sides * scale,
         });
         (played.collect(), start)
     }

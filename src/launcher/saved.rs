@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use super::{Look, Mode};
 use crate::changes::{Changes, Mod, SPEEDS};
-use crate::dance::Options;
+use crate::dance::{MAX_CURSORS, Options};
 use crate::library::Entry;
 use crate::record;
 use crate::settings::{Settings, name, named};
@@ -149,6 +149,8 @@ impl Saved {
                 "cursor": name(self.dance.cursor),
                 "size": self.dance.size,
                 "length": self.dance.length,
+                "tag": self.dance.tag,
+                "mirror": self.dance.mirror,
             },
             "changes": {
                 "speed": self.changes.speed,
@@ -187,11 +189,17 @@ fn dance_from_json(json: &Value) -> Options {
         let number = json[name].as_f64().map(|number| number as f32);
         number.map_or(default, |number| number.clamp(range.start, range.end))
     };
+    let count = |name: &str| {
+        let count = json[name].as_u64().unwrap_or(1);
+        count.clamp(1, MAX_CURSORS as u64) as usize
+    };
     Options {
         style: named(&json["style"]),
         cursor: named(&json["cursor"]),
         size: number("size", SIZES, default.size),
         length: number("length", LENGTHS, default.length),
+        tag: count("tag"),
+        mirror: count("mirror"),
     }
 }
 
@@ -239,6 +247,8 @@ mod tests {
                     cursor: Cursor::Rainbow,
                     size: 20.0,
                     length: 0.5,
+                    tag: 3,
+                    mirror: 8,
                 },
                 changes: Changes {
                     speed: 1.25,

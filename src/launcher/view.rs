@@ -7,10 +7,13 @@ use glam::{Vec2, Vec4};
 
 use super::panel::{Switches, Tab};
 use super::saved::{LENGTHS, SIZES, Saved};
-use super::widgets::{SMALL, SWITCH_WIDTH, range_slider, slider, switch, text_button, value_at};
+use super::widgets::{
+    SMALL, STEPPER_WIDTH, SWITCH_WIDTH, range_slider, slider, stepper, switch, text_button,
+    value_at,
+};
 use super::{Action, Launcher, Look, Menu, Mode, Pick};
 use crate::changes::{Changes, Mod, SPEEDS};
-use crate::dance::{self, Cursor, Options};
+use crate::dance::{self, Cursor, MAX_CURSORS, Options};
 use crate::library::Entry;
 use crate::settings::name;
 use crate::ui::theme::{
@@ -457,6 +460,25 @@ impl Launcher {
                 }));
             }
             x = left + SLIDER_WIDTH + 18.0;
+        }
+
+        for (label, value) in [("Tag", options.tag), ("Mirror", options.mirror)] {
+            let label_width = ui.width(label, SMALL);
+            ui.text(label, x, y, Align::Left, label_width + 1.0, SMALL);
+            let left = x + label_width + 8.0;
+            if let Some(value) = stepper(ui, left, y, value, 1..=MAX_CURSORS) {
+                action = Some(Action::SetDance(match label {
+                    "Tag" => Options {
+                        tag: value,
+                        ..options
+                    },
+                    _ => Options {
+                        mirror: value,
+                        ..options
+                    },
+                }));
+            }
+            x = left + STEPPER_WIDTH + 14.0;
         }
         action
     }

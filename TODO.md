@@ -5,7 +5,7 @@
 - [x] Speed and pitch settings
 - [x] Start and end times
 - [x] Mods
-- [ ] Mirror and tag cursors
+- [x] Mirror and tag cursors
 - [ ] Watch a replay
 - [ ] Watch knockout
 - [x] Audio settings: volume and offset

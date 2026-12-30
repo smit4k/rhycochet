@@ -7,7 +7,7 @@ use clap::{Args, Parser, Subcommand};
 use rhycochet::app;
 use rhycochet::audio::Song;
 use rhycochet::changes::{Changes, Mod, SPEEDS};
-use rhycochet::dance::{Cursor, Options, Style};
+use rhycochet::dance::{Cursor, MAX_CURSORS, Options, Style};
 use rhycochet::game::{Game, Profile};
 use rhycochet::gpu::Gpu;
 use rhycochet::map::Map;
@@ -138,6 +138,12 @@ struct LookArgs {
     /// How long the trail is compared to normal, unless it is the game's
     #[arg(long, value_name = "SCALE", default_value_t = Options::default().length)]
     trail_length: f32,
+    /// How many cursors take turns to play the notes, up to 8
+    #[arg(long, value_name = "CURSORS", default_value_t = 1, value_parser = parse_cursors)]
+    tag: usize,
+    /// How many times to repeat everything in a circle, up to 8
+    #[arg(long, value_name = "COPIES", default_value_t = 1, value_parser = parse_cursors)]
+    mirror: usize,
 }
 
 impl LookArgs {
@@ -147,6 +153,8 @@ impl LookArgs {
             cursor: self.cursor,
             size: self.cursor_size.max(0.0),
             length: self.trail_length.max(0.01),
+            tag: self.tag,
+            mirror: self.mirror,
         }
     }
 
@@ -164,6 +172,12 @@ impl LookArgs {
         }
         Game::load(self.game.as_deref(), profile)
     }
+}
+
+fn parse_cursors(text: &str) -> Result<usize, String> {
+    let count = text.parse().ok();
+    let count = count.filter(|count| (1..=MAX_CURSORS).contains(count));
+    count.ok_or_else(|| format!("it has to be from 1 to {MAX_CURSORS}"))
 }
 
 fn parse_resolution(height: &str) -> Result<[u32; 2], String> {

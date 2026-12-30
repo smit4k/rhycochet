@@ -288,7 +288,7 @@ impl App {
             attributes = with_icon(attributes, event_loop);
         }
         if matches!(start, Start::Launcher(_)) {
-            attributes = attributes.with_min_inner_size(LogicalSize::new(860, 480));
+            attributes = attributes.with_min_inner_size(LogicalSize::new(1066, 480));
         }
         if let Start::Play(play) = &start
             && play.settings.graphics.fullscreen

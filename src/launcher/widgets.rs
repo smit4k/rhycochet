@@ -1,6 +1,6 @@
 //! The things in the launcher that can be clicked or dragged.
 
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 
 use glam::Vec2;
 
@@ -54,6 +54,49 @@ pub fn slider(ui: &mut Ui, x: f32, y: f32, width: f32, part: Option<f32>) -> Opt
     };
     let part = (to.x - track.min.x) / width;
     area.contains(from).then(|| part.clamp(0.0, 1.0))
+}
+
+/// How wide the buttons to change a number are.
+pub const STEPPER_WIDTH: f32 = 60.0;
+
+/// Changes a number with a button on each side of it. Returns what it changes
+/// to.
+pub fn stepper(
+    ui: &mut Ui,
+    x: f32,
+    y: f32,
+    value: usize,
+    range: RangeInclusive<usize>,
+) -> Option<usize> {
+    let area = Rect::new(x, y - 13.0, STEPPER_WIDTH, 26.0);
+    ui.fill(area, 7.0, TRACK);
+    ui.outline(area, 7.0, BORDER);
+    let mut changed = None;
+    for (text, left, next) in [
+        ("−", x, value.checked_sub(1)),
+        ("+", x + STEPPER_WIDTH - 22.0, value.checked_add(1)),
+    ] {
+        let button = Rect::new(left, y - 13.0, 22.0, 26.0);
+        let next = next.filter(|next| range.contains(next));
+        let mut colour = SEGMENT;
+        if next.is_some() {
+            let response = ui.button(button, button);
+            let bright = response.hovered || response.pressed;
+            colour = if bright { TEXT } else { MUTED };
+            if response.clicked {
+                changed = next;
+            }
+        }
+        let style = Style { colour, ..SMALL };
+        ui.text(text, button.centre().x, y, Align::Centre, 22.0, style);
+    }
+    let style = Style {
+        colour: TEXT,
+        ..SMALL
+    };
+    let text = value.to_string();
+    ui.text(&text, area.centre().x, y, Align::Centre, 20.0, style);
+    changed
 }
 
 /// Chooses part of something, by where it starts and ends. `dragged` is which of

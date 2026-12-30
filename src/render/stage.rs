@@ -10,7 +10,7 @@ use glam::{Vec2, Vec3, Vec4};
 use super::glow::Glow;
 use super::text::{Alignment, Typesetter};
 use crate::changes::{Changes, Mod};
-use crate::dance::{self, Mover, START_MS};
+use crate::dance::{self, Mover, Path, START_MS};
 use crate::game::{Profile, Rays, Trail};
 use crate::map::Note;
 
@@ -59,14 +59,20 @@ pub struct Stage {
     /// Before any changes.
     song_length_ms: f64,
     profile: Profile,
-    mover: Box<dyn Mover>,
-    /// `None` for the game's own cursor.
-    glow: Option<Glow>,
+    /// Those that share the notes.
+    cursors: Vec<Dancer>,
     options: dance::Options,
     changes: Changes,
     /// Whether to show what is around the playfield.
     pub show_hud: bool,
     length_ms: f64,
+}
+
+/// One of the cursors.
+struct Dancer {
+    path: Path,
+    /// `None` for the game's own cursor.
+    glow: Option<Glow>,
 }
 
 /// The textures that can be drawn with.
@@ -108,6 +114,9 @@ pub struct Draw {
 pub struct Frame {
     pub vertices: Vec<Vertex>,
     pub draws: Vec<Draw>,
+    /// Cursors that glow and so get brighter where they overlap each other, on
+    /// top of everything else. Each is drawn by itself first.
+    pub glowing: Vec<Vec<Draw>>,
 }
 
 /// The size of what is being drawn to.
@@ -128,6 +137,16 @@ struct Plane {
 impl Plane {
     fn point(&self, position: Vec2) -> Vec3 {
         self.origin + self.right * position.x + self.up * position.y
+    }
+
+    /// The same plane turned around its middle.
+    fn turned(&self, angle: f32) -> Self {
+        let (sin, cos) = angle.sin_cos();
+        Self {
+            right: self.right * cos + self.up * sin,
+            up: self.up * cos - self.right * sin,
+            ..*self
+        }
     }
 
     /// The same plane further from the camera.
@@ -257,8 +276,6 @@ impl Stage {
         if let Some(end_ms) = changes.end_ms {
             length_ms = length_ms.min(changes.played_ms(end_ms.into()));
         }
-        let path = options.style.plan(&notes, length_ms);
-        let mover = Box::new(path.scaled(changes.mods.scale()));
         let mut stage = Self {
             notes,
             skipped,
@@ -266,37 +283,55 @@ impl Stage {
             title,
             song_length_ms,
             profile,
-            mover,
-            glow: None,
+            cursors: Vec::new(),
             options,
             changes,
             show_hud: true,
             length_ms,
         };
-        stage.set_glow();
+        stage.plan();
         stage
     }
 
     pub fn set_options(&mut self, options: dance::Options) {
         let previous = std::mem::replace(&mut self.options, options);
-        if options.style != previous.style {
-            let path = options.style.plan(&self.notes, self.length_ms);
-            self.mover = Box::new(path.scaled(self.changes.mods.scale()));
-        } else if let Some(glow) = &mut self.glow
-            && options.length == previous.length
-            && options.cursor != dance::Cursor::Rhythia
-        {
+        let glows = |options: dance::Options| options.cursor != dance::Cursor::Rhythia;
+        if (options.style, options.tag) != (previous.style, previous.tag) {
+            self.plan();
+        } else if options.length != previous.length || glows(options) != glows(previous) {
+            self.set_glow();
+        } else {
             // The rest doesn't change where the trail is.
-            glow.options = options;
-            return;
+            for glow in self.cursors.iter_mut().filter_map(|c| c.glow.as_mut()) {
+                glow.options = options;
+            }
         }
+    }
+
+    fn plan(&mut self) {
+        let dance::Options { style, tag, .. } = self.options;
+        let paths = style.plan(&self.notes, self.length_ms, tag.max(1));
+        let cursors = paths.into_iter().map(|path| Dancer { path, glow: None });
+        self.cursors = cursors.collect();
         self.set_glow();
     }
 
     fn set_glow(&mut self) {
-        let mover = self.mover.as_ref();
-        self.glow = (self.options.cursor != dance::Cursor::Rhythia)
-            .then(|| Glow::new(self.options, mover, START_MS, self.length_ms));
+        let (options, end_ms) = (self.options, self.length_ms);
+        if options.cursor == dance::Cursor::Rhythia {
+            for cursor in &mut self.cursors {
+                cursor.glow = None;
+            }
+            return;
+        }
+        // Long maps take a while, so they are done at the same time.
+        std::thread::scope(|scope| {
+            for (i, cursor) in self.cursors.iter_mut().enumerate() {
+                scope.spawn(move || {
+                    cursor.glow = Some(Glow::new(options, i, &cursor.path, START_MS, end_ms));
+                });
+            }
+        });
     }
 
     pub fn changes(&self) -> Changes {
@@ -341,8 +376,13 @@ impl Stage {
             add_rays(&mut frame, rays, time_ms);
         }
 
-        let cursor = self.mover.position(time_ms);
-        let camera = cursor * profile.parallax;
+        // With more than one cursor it follows the middle of them all, which
+        // for mirror images is always that of the grid.
+        let positions = self.cursors.iter().map(|c| c.path.position(time_ms));
+        let middle = positions.sum::<Vec2>() / self.cursors.len() as f32;
+        let mirror = self.options.mirror.max(1);
+        let middle = if mirror > 1 { Vec2::ZERO } else { middle };
+        let camera = middle * profile.parallax;
         let playfield = Plane {
             origin: (-camera).extend(-CAMERA_DISTANCE),
             right: Vec3::X,
@@ -360,20 +400,36 @@ impl Stage {
         if self.show_hud {
             self.add_panels(&mut frame, typesetter, &playfield, pixels_per_unit, time_ms);
         }
-        self.add_notes(&mut frame, &playfield, time_ms);
+        let copies: Vec<_> = (0..mirror)
+            .map(|i| playfield.turned(i as f32 / mirror as f32 * TAU))
+            .collect();
+        self.add_notes(&mut frame, &copies, time_ms);
 
-        match &self.glow {
-            Some(glow) => add_glow(&mut frame, &playfield, glow, cursor, time_ms),
-            None => self.add_cursor(&mut frame, &playfield, cursor, time_ms),
+        let is_alone = copies.len() * self.cursors.len() == 1;
+        for (i, playfield) in copies.iter().enumerate() {
+            for cursor in &self.cursors {
+                let Some(glow) = &cursor.glow else {
+                    self.add_cursor(&mut frame, playfield, &cursor.path, time_ms);
+                    continue;
+                };
+                let before = (!is_alone).then(|| std::mem::take(&mut frame.draws));
+                let position = cursor.path.position(time_ms);
+                add_glow(&mut frame, playfield, glow, position, time_ms, i);
+                if let Some(before) = before {
+                    let draws = std::mem::replace(&mut frame.draws, before);
+                    frame.glowing.push(draws);
+                }
+            }
         }
         frame
     }
 
-    fn add_cursor(&self, frame: &mut Frame, playfield: &Plane, cursor: Vec2, time_ms: f64) {
+    fn add_cursor(&self, frame: &mut Frame, playfield: &Plane, path: &Path, time_ms: f64) {
+        let cursor = path.position(time_ms);
         let profile = &self.profile;
         let size = Vec2::splat(CURSOR_SIZE * profile.cursor.scale);
         if let Some(trail) = &profile.trail {
-            for stamp in trail_stamps(trail, size.x, self.mover.as_ref(), time_ms) {
+            for stamp in trail_stamps(trail, size.x, path, time_ms) {
                 let colour = trail.colour.extend(stamp.opacity);
                 let size = size * stamp.scale;
                 frame.image(Image::Trail, playfield, stamp.position, size, colour);
@@ -400,7 +456,8 @@ impl Stage {
         }
     }
 
-    fn add_notes(&self, frame: &mut Frame, playfield: &Plane, time_ms: f64) {
+    /// `copies` are where to repeat them.
+    fn add_notes(&self, frame: &mut Frame, copies: &[Plane], time_ms: f64) {
         let profile = &self.profile;
         let approach_ms = profile.spawn_distance / profile.approach_rate * 1000.0;
         let speed = profile.approach_rate * SPEED_SCALE / 1000.0;
@@ -426,18 +483,19 @@ impl Stage {
                 opacity = opacity.min(vanish.opacity(time_left));
             }
             let index = self.skipped + i;
-            let mut position = note.position * mods.scale();
+            let mut position = note.position;
             if mods.has(Mod::Chaos) {
                 position += chaos(index, time_left * self.changes.speed);
             }
-            frame.image(
-                Image::Note,
-                &playfield.behind(speed * time_left),
-                position,
-                Vec2::splat(profile.note_scale),
-                self.note_colours[index % self.note_colours.len()]
-                    .extend(opacity * profile.note_opacity),
-            );
+            let colour = self.note_colours[index % self.note_colours.len()]
+                .extend(opacity * profile.note_opacity);
+            // In the middle they would all be in the same place.
+            let is_middle = position.abs_diff_eq(Vec2::ZERO, 1e-3);
+            for playfield in &copies[..if is_middle { 1 } else { copies.len() }] {
+                let plane = playfield.behind(speed * time_left);
+                let size = Vec2::splat(profile.note_scale);
+                frame.image(Image::Note, &plane, position, size, colour);
+            }
         }
     }
 
@@ -617,14 +675,21 @@ fn chaos(index: usize, time_left: f32) -> Vec2 {
     direction * 2.0 * ((time_left - 250.0).max(0.0) / 400.0).powf(1.5)
 }
 
-fn add_glow(frame: &mut Frame, playfield: &Plane, glow: &Glow, cursor: Vec2, time_ms: f64) {
-    for dot in glow.dots(time_ms) {
+fn add_glow(
+    frame: &mut Frame,
+    playfield: &Plane,
+    glow: &Glow,
+    cursor: Vec2,
+    time_ms: f64,
+    copy: usize,
+) {
+    for dot in glow.dots(time_ms, copy) {
         let size = Vec2::splat(dot.radius * 2.0);
         let colour = dot.colour.extend(dot.opacity);
         frame.image(Image::GlowTrail, playfield, dot.position, size, colour);
     }
     let size = Vec2::splat(glow.radius() * 2.0);
-    let colour = glow.colour(time_ms).extend(1.0);
+    let colour = glow.colour(time_ms, copy).extend(1.0);
     frame.image(Image::GlowCursor, playfield, cursor, size, colour);
     frame.image(Image::GlowCursorTop, playfield, cursor, size, Vec4::ONE);
 }
@@ -777,7 +842,7 @@ mod tests {
     /// The depth, opacity and red of each visible note.
     fn visible(stage: &Stage, time_ms: f64) -> Vec<(f32, f32, f32)> {
         let mut frame = Frame::default();
-        stage.add_notes(&mut frame, &PLAYFIELD, time_ms);
+        stage.add_notes(&mut frame, &[PLAYFIELD], time_ms);
         let quads = frame.vertices.chunks(6);
         quads
             .map(|v| (-v[0].position[2], v[0].colour[3], v[0].colour[0]))
@@ -842,17 +907,44 @@ mod tests {
         for mods in [&[Mod::HardRock][..], &[Mod::HardRock, Mod::Chaos]] {
             let stage = with_mods(&[2000, 2400], mods);
             let mut frame = Frame::default();
-            stage.add_notes(&mut frame, &PLAYFIELD, 1900.0);
+            stage.add_notes(&mut frame, &[PLAYFIELD], 1900.0);
             let corners: Vec<_> = frame.vertices.iter().rev().take(6).collect();
             let sum: Vec2 = corners.iter().map(|v| Vec2::from_slice(&v.position)).sum();
             let centre = sum / 6.0;
             assert!(centre.abs_diff_eq(Vec2::splat(1.35), 1e-3), "{centre}");
-            let cursor = stage.mover.position(2000.0);
+            let cursor = stage.cursors[0].path.position(2000.0);
             assert!(cursor.abs_diff_eq(centre, 1e-2), "{cursor}");
         }
         assert_eq!(chaos(5, 200.0), Vec2::ZERO);
         assert!((chaos(5, 650.0).length() - 2.0).abs() < 1e-3);
         assert_ne!(chaos(5, 650.0), chaos(6, 650.0));
+    }
+
+    #[test]
+    fn everything_is_mirrored() {
+        let mut stage = stage(&[2000], 0.0);
+        stage.set_options(dance::Options {
+            tag: 2,
+            mirror: 4,
+            ..stage.options
+        });
+        let copies = [0.0, 0.25, 0.5, 0.75].map(|turn| PLAYFIELD.turned(turn * TAU));
+        let mut frame = Frame::default();
+        stage.add_notes(&mut frame, &copies, 1500.0);
+        let notes = frame.vertices.chunks(6);
+        let centres: Vec<Vec2> = notes
+            .map(|v| {
+                v.iter()
+                    .map(|v| Vec2::from_slice(&v.position))
+                    .sum::<Vec2>()
+                    / 6.0
+            })
+            .collect();
+        let expected = [(1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)];
+        for (centre, (x, y)) in centres.iter().zip(expected) {
+            assert!(centre.abs_diff_eq(Vec2::new(x, y), 1e-3), "{centres:?}");
+        }
+        assert_eq!((centres.len(), stage.cursors.len()), (4, 2));
     }
 
     #[test]

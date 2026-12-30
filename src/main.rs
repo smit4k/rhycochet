@@ -21,7 +21,8 @@ struct Cli {
 enum Command {
     /// Print a map's title, note count and other details
     Info { map: PathBuf },
-    /// Play a map in a window (Esc to quit)
+    /// Play a map in a window (Esc to quit), with the graphics and audio settings
+    /// from the launcher
     Play {
         map: PathBuf,
         /// Use a Rhythia settings file, instead of the game's defaults

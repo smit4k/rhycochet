@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use kira::sound::PlaybackState;
 use kira::sound::static_sound::{StaticSoundData, StaticSoundHandle};
-use kira::{AudioManager, AudioManagerSettings};
+use kira::{AudioManager, AudioManagerSettings, Decibels};
+
+use crate::settings::Audio;
 
 /// Time between playback starting and the song starting, the same as in
 /// the open-source client by default.
@@ -40,13 +42,13 @@ impl Song {
     }
 
     /// Starts playing on the default output device.
-    pub fn play(self) -> Result<Playback> {
+    pub fn play(self, settings: Audio) -> Result<Playback> {
         let sound = match self.0 {
             Some(data) => {
                 let mut manager = AudioManager::new(AudioManagerSettings::default())
                     .context("could not open an audio output device")?;
                 let handle = manager
-                    .play(data.start_time(LEAD_IN))
+                    .play(data.start_time(LEAD_IN).volume(decibels(settings.volume)))
                     .context("could not play the map's audio")?;
                 Some((manager, handle))
             }
@@ -56,8 +58,13 @@ impl Song {
             sound,
             clock: Clock::new(-LEAD_IN.as_secs_f64() * 1000.0),
             last_update: Instant::now(),
+            offset_ms: settings.offset_ms.into(),
         })
     }
+}
+
+fn decibels(volume: f32) -> Decibels {
+    Decibels((20.0 * volume.log10()).max(Decibels::SILENCE.0))
 }
 
 pub struct Playback {
@@ -65,16 +72,20 @@ pub struct Playback {
     sound: Option<(AudioManager, StaticSoundHandle)>,
     clock: Clock,
     last_update: Instant,
+    /// How far what is shown is behind the clock.
+    offset_ms: f64,
 }
 
 impl Playback {
-    /// The current position in the song. Negative during the lead-in, and
+    /// The position in the song to show. Negative during the lead-in, and
     /// keeps counting after the song ends.
     pub fn time_ms(&mut self) -> f64 {
         let now = Instant::now();
         let elapsed_ms = (now - self.last_update).as_secs_f64() * 1000.0;
         self.last_update = now;
-        self.clock.advance(elapsed_ms, self.audio_position_ms())
+        let time_ms = self.clock.advance(elapsed_ms, self.audio_position_ms());
+        // There is nothing to show from before the lead-in.
+        (time_ms - self.offset_ms).max(-LEAD_IN.as_secs_f64() * 1000.0)
     }
 
     /// `None` when there is no audio to follow: in the lead-in, after the end,
@@ -155,6 +166,13 @@ mod tests {
             }
             previous = time;
         }
+    }
+
+    #[test]
+    fn volumes() {
+        assert_eq!(decibels(1.0), Decibels::IDENTITY);
+        assert_eq!(decibels(0.0), Decibels::SILENCE);
+        assert!((decibels(0.5).as_amplitude() - 0.5).abs() < 1e-3);
     }
 
     #[test]

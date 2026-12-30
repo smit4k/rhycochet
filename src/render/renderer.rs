@@ -10,7 +10,6 @@ use super::text::{ATLAS_SIZE, Typesetter};
 use super::{Stage, glow};
 use crate::game::{Game, Profile};
 
-const ANTI_ALIASING_SAMPLES: u32 = 4;
 const GRADE_IMAGE: &str = "Textures/Game/ratings/score_SS.png";
 
 pub struct Renderer {
@@ -22,6 +21,8 @@ pub struct Renderer {
     images: Images,
     glyphs: wgpu::Texture,
     vertices: DynamicBuffer,
+    /// For smooth edges. If this is 1 then nothing is multisampled.
+    samples: u32,
     /// Remade whenever the size of the target changes.
     multisampled: Option<wgpu::Texture>,
 }
@@ -60,11 +61,13 @@ impl Images {
 
 impl Renderer {
     /// `format` is that of the textures to be drawn to. It must not be an sRGB
-    /// one, as colours are output as sRGB already.
+    /// one, as colours are output as sRGB already. `samples` is how many each
+    /// pixel has, which the GPU has to support for that format.
     pub fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         format: wgpu::TextureFormat,
+        samples: u32,
         game: &Game,
     ) -> Result<Self> {
         let projection_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -172,7 +175,8 @@ impl Renderer {
             immediate_size: 0,
         });
         let shader = device.create_shader_module(wgpu::include_wgsl!("shader.wgsl"));
-        let pipeline = |fragment| create_pipeline(device, format, &layout, &shader, fragment);
+        let pipeline =
+            |fragment| create_pipeline(device, format, samples, &layout, &shader, fragment);
         Ok(Self {
             typesetter: Typesetter::new(vec![Box::new(font)], Vec::new())
                 .with_context(|| format!("could not use {}", profile.font))?,
@@ -190,6 +194,7 @@ impl Renderer {
             images,
             glyphs,
             vertices: DynamicBuffer::new(device),
+            samples,
             multisampled: None,
         })
     }
@@ -212,7 +217,7 @@ impl Renderer {
                     label: Some("multisampled"),
                     size: target.size(),
                     mip_level_count: 1,
-                    sample_count: ANTI_ALIASING_SAMPLES,
+                    sample_count: self.samples,
                     dimension: wgpu::TextureDimension::D2,
                     format: target.format(),
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -234,17 +239,24 @@ impl Renderer {
         let projection = perspective(stage.vertical_fov(), view.width / view.height, 0.05, 1000.0);
         queue.write_buffer(&self.projection, 0, bytemuck::bytes_of(&projection));
 
+        let target = target.create_view(&Default::default());
+        let multisampled = multisampled.create_view(&Default::default());
+        let (view, resolve_target, store) = if self.samples > 1 {
+            (&multisampled, Some(&target), wgpu::StoreOp::Discard)
+        } else {
+            (&target, None, wgpu::StoreOp::Store)
+        };
         let [r, g, b] = stage.background_colour().as_dvec3().to_array();
         let mut encoder = device.create_command_encoder(&Default::default());
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: None,
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &multisampled.create_view(&Default::default()),
+                view,
                 depth_slice: None,
-                resolve_target: Some(&target.create_view(&Default::default())),
+                resolve_target,
                 ops: wgpu::Operations {
                     load: wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a: 1.0 }),
-                    store: wgpu::StoreOp::Discard,
+                    store,
                 },
             })],
             ..Default::default()
@@ -270,6 +282,7 @@ impl Renderer {
 fn create_pipeline(
     device: &wgpu::Device,
     format: wgpu::TextureFormat,
+    samples: u32,
     layout: &wgpu::PipelineLayout,
     shader: &wgpu::ShaderModule,
     fragment: &str,
@@ -291,7 +304,7 @@ fn create_pipeline(
         },
         primitive: Default::default(),
         multisample: wgpu::MultisampleState {
-            count: ANTI_ALIASING_SAMPLES,
+            count: samples,
             ..Default::default()
         },
         depth_stencil: None,

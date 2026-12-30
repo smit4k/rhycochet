@@ -1,8 +1,10 @@
 //! The window for choosing what to play. The selected map is shown playing,
 //! without sound, in the look that has been chosen.
 
+mod panel;
 mod saved;
 mod view;
+mod widgets;
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Sender, channel};
@@ -22,13 +24,23 @@ use crate::library::{self, Entry};
 use crate::map::Map;
 use crate::render::Stage;
 use crate::render::renderer::Renderer;
+use crate::settings::Settings;
 use crate::ui::Ui;
+use crate::ui::theme::BACKGROUND;
+use panel::Tab;
 use saved::Saved;
+
+/// What the launcher was last set to.
+pub fn saved_settings() -> Settings {
+    Saved::load().settings
+}
 
 /// Something that was being done in the background is finished.
 pub enum Message {
     Decoded(PathBuf, Box<Result<Song>>),
     Picked(Pick, PathBuf),
+    /// The maps in a folder.
+    Listed(PathBuf, Vec<Entry>),
 }
 
 /// What a file is being picked for.
@@ -37,6 +49,7 @@ pub enum Pick {
     Map,
     Settings,
     Game,
+    MapsFolder,
 }
 
 /// Where the game settings to use come from.
@@ -68,6 +81,8 @@ enum Action {
     SetLook(Look),
     ToggleHud,
     SetDance(Options),
+    SetSettings(Settings),
+    RemoveMapsFolder,
     Play,
 }
 
@@ -89,8 +104,10 @@ struct Selected {
 
 pub struct Launcher {
     saved: Saved,
-    /// Maps in the game's library.
+    /// Maps in the game's library, and in the user's own folder of them.
     library: Vec<Entry>,
+    /// How many maps there are in that folder, once they have been listed.
+    folder_maps: Option<usize>,
     query: String,
     /// The maps that match what is being searched for.
     found: Vec<Entry>,
@@ -108,6 +125,10 @@ pub struct Launcher {
     animation: view::Animation,
     /// What is open, and where its left is.
     menu: Option<(Menu, f32)>,
+    /// The page of the settings that is open.
+    tab: Option<Tab>,
+    /// The kinds of anti-aliasing that can be used.
+    sample_counts: Vec<u32>,
     /// Whether something changed that hasn't been saved, as it could still be
     /// being dragged.
     unsaved: bool,
@@ -120,6 +141,7 @@ impl Launcher {
         let saved = Saved::load();
         let mut launcher = Self {
             library: library::game_maps(),
+            folder_maps: None,
             query: String::new(),
             found: Vec::new(),
             selected: None,
@@ -132,6 +154,8 @@ impl Launcher {
             dragging_file: false,
             animation: view::Animation::new(&saved),
             menu: None,
+            tab: None,
+            sample_counts: display.sample_counts.clone(),
             unsaved: false,
             decoder: start_decoder(proxy.clone()),
             proxy,
@@ -153,7 +177,34 @@ impl Launcher {
             (None, None) => {}
         }
         launcher.search();
+        launcher.list_folder();
         launcher
+    }
+
+    pub fn settings(&self) -> Settings {
+        self.saved.settings
+    }
+
+    /// Lists the maps in the user's folder on another thread, as there could be
+    /// a lot to read.
+    fn list_folder(&mut self) {
+        self.folder_maps = None;
+        if let Some(folder) = self.saved.maps_folder.clone() {
+            let proxy = self.proxy.clone();
+            std::thread::spawn(move || {
+                let maps = library::maps_in(&folder);
+                // If this fails then the window is closed.
+                let _ = proxy.send_event(Message::Listed(folder, maps));
+            });
+        }
+    }
+
+    fn set_maps_folder(&mut self, folder: Option<PathBuf>) {
+        self.saved.maps_folder = folder;
+        self.saved.save();
+        self.library = library::game_maps();
+        self.search();
+        self.list_folder();
     }
 
     /// Every map there is, with those that were opened from files first.
@@ -186,17 +237,20 @@ impl Launcher {
             Profile::default()
         });
         let game = Game { files, profile };
-        self.renderer = Some(display.renderer(&game)?);
+        self.renderer = Some(display.renderer(&game, self.saved.settings.graphics.samples)?);
         self.game = Some(game);
         self.update_stage()
     }
 
     fn set_look(&mut self, look: Look, display: &Display) -> Result<()> {
         let profile = look.profile()?;
+        let samples = self.saved.settings.graphics.samples;
         if let Some(game) = &mut self.game {
             let previous = std::mem::replace(&mut game.profile, profile);
             // The files it uses could be missing.
-            let renderer = game.note_colours().and_then(|_| display.renderer(game));
+            let renderer = game
+                .note_colours()
+                .and_then(|_| display.renderer(game, samples));
             match renderer {
                 Ok(renderer) => self.renderer = Some(renderer),
                 Err(error) => {
@@ -208,6 +262,18 @@ impl Launcher {
         self.saved.look = look;
         self.saved.save();
         self.update_stage()
+    }
+
+    fn set_settings(&mut self, settings: Settings, display: &Display) -> Result<()> {
+        let previous = std::mem::replace(&mut self.saved.settings, settings);
+        self.unsaved = true;
+        let samples = settings.graphics.samples;
+        if samples != previous.graphics.samples
+            && let Some(game) = &self.game
+        {
+            self.renderer = Some(display.renderer(game, samples)?);
+        }
+        Ok(())
     }
 
     /// Has to be called when the map, look or song changes.
@@ -324,6 +390,19 @@ impl Launcher {
                 self.saved.save();
                 result
             }
+            Message::Picked(Pick::MapsFolder, folder) => {
+                self.set_maps_folder(Some(folder));
+                Ok(())
+            }
+            Message::Listed(folder, maps) => {
+                // Another could have been chosen since.
+                if self.saved.maps_folder.as_ref() == Some(&folder) {
+                    self.folder_maps = Some(maps.len());
+                    library::merge(&mut self.library, maps);
+                    self.search();
+                }
+                Ok(())
+            }
         };
         if let Err(error) = result {
             self.show_error(&error);
@@ -331,6 +410,12 @@ impl Launcher {
     }
 
     pub fn key(&mut self, key: &Key, text: Option<&str>) {
+        if self.tab.is_some() {
+            if *key == Key::Named(NamedKey::Escape) {
+                self.tab = None;
+            }
+            return;
+        }
         match key {
             Key::Named(NamedKey::ArrowDown) => self.select_nearby(1),
             Key::Named(NamedKey::ArrowUp) => self.select_nearby(-1),
@@ -391,7 +476,13 @@ impl Launcher {
         let (action, preview_size) = self.view(ui, size);
         self.draw_preview(display, preview_size);
         let preview = self.stage.as_ref().and(self.preview.as_ref());
-        ui.draw(&display.device, &display.queue, target, preview);
+        ui.draw(
+            &display.device,
+            &display.queue,
+            target,
+            preview,
+            Some(BACKGROUND),
+        );
 
         let result = match action {
             Some(Action::Select(path)) => self.select(&path),
@@ -414,6 +505,11 @@ impl Launcher {
                 if let Some(stage) = &mut self.stage {
                     stage.set_options(options);
                 }
+                Ok(())
+            }
+            Some(Action::SetSettings(settings)) => self.set_settings(settings, display),
+            Some(Action::RemoveMapsFolder) => {
+                self.set_maps_folder(None);
                 Ok(())
             }
             Some(Action::Play) => {
@@ -510,9 +606,14 @@ fn pick_file(pick: Pick, window: &Window, proxy: EventLoopProxy<Message>) {
         Pick::Game => dialog
             .set_title("Where is rhythia.exe?")
             .add_filter("Rhythia", &["exe"]),
+        Pick::MapsFolder => dialog.set_title("Choose a folder with maps"),
     };
     std::thread::spawn(move || {
-        if let Some(path) = dialog.pick_file() {
+        let path = match pick {
+            Pick::MapsFolder => dialog.pick_folder(),
+            _ => dialog.pick_file(),
+        };
+        if let Some(path) = path {
             // If this fails then the window is closed.
             let _ = proxy.send_event(Message::Picked(pick, path));
         }

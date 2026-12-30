@@ -5,7 +5,9 @@ use std::time::Instant;
 use clap::ValueEnum;
 use glam::{Vec2, Vec4};
 
+use super::panel::{Switches, Tab};
 use super::saved::{LENGTHS, SIZES, Saved, name};
+use super::widgets::{SMALL, SWITCH_WIDTH, slider, switch, text_button, value_at};
 use super::{Action, Launcher, Look, Menu, Pick};
 use crate::dance::{self, Cursor, Options};
 use crate::library::Entry;
@@ -26,9 +28,9 @@ const MENU_ROW_HEIGHT: f32 = 28.0;
 const ROW_HEIGHT: f32 = 48.0;
 const ROW_SPACING: f32 = 4.0;
 const PADDING: f32 = 16.0;
+const SLIDER_WIDTH: f32 = 64.0;
 
 const BODY: Style = Style::new(13.0, Weight::Medium, TEXT);
-const SMALL: Style = Style::new(12.0, Weight::Regular, MUTED);
 
 /// Values that move smoothly to where they should be.
 pub struct Animation {
@@ -41,6 +43,7 @@ pub struct Animation {
     /// The left and right of the light behind the chosen look.
     look: Option<[f32; 2]>,
     hud: f32,
+    pub(super) switches: Switches,
 }
 
 impl Animation {
@@ -52,6 +55,7 @@ impl Animation {
             show_selected: false,
             look: None,
             hud: f32::from(saved.show_hud),
+            switches: Switches::new(&saved.settings.graphics),
         }
     }
 
@@ -62,7 +66,7 @@ impl Animation {
 }
 
 /// Moves most of the way there in 50 ms.
-fn approach(value: &mut f32, target: f32, seconds: f32) {
+pub(super) fn approach(value: &mut f32, target: f32, seconds: f32) {
     *value += (target - *value) * (1.0 - (-seconds / 0.05).exp());
     if (*value - target).abs() < 0.01 {
         *value = target;
@@ -82,10 +86,10 @@ impl Launcher {
         let preview = Rect::new(left, HEADER_HEIGHT, width, preview_height);
         let pixels = ui.picture(preview);
 
-        // Nothing else can be used while a menu is open.
+        // Nothing else can be used while a menu or the settings are open.
         let mouse = ui.mouse;
-        let menu = self.menu;
-        if menu.is_some() {
+        let (menu, tab) = (self.menu, self.tab);
+        if menu.is_some() || tab.is_some() {
             ui.mouse = Mouse::default();
         }
         let mut action = self.view_maps(ui, size.y, seconds);
@@ -100,6 +104,9 @@ impl Launcher {
         if let Some((menu, left)) = menu {
             let bottom = controls.min.y + CONTROL_ROWS[0] - 20.0;
             action = self.view_menu(ui, menu, Vec2::new(left, bottom)).or(action);
+        }
+        if let Some(tab) = tab {
+            action = self.view_settings(ui, size, tab, seconds).or(action);
         }
 
         if self.dragging_file {
@@ -191,6 +198,10 @@ impl Launcher {
         let middle = top + SIDEBAR_BOTTOM / 2.0;
         if text_button(ui, "Open a map file", PADDING, middle) {
             action = Some(Action::Pick(Pick::Map));
+        }
+        let x = SIDEBAR_WIDTH - PADDING - ui.width("Settings", SMALL);
+        if text_button(ui, "Settings", x, middle) {
+            self.tab = Some(Tab::Graphics);
         }
         action
     }
@@ -363,17 +374,10 @@ impl Launcher {
             let colour = if enabled { MUTED } else { SEGMENT };
             let style = Style { colour, ..SMALL };
             ui.text(label, x, y, Align::Left, label_width + 1.0, style);
-            let track = Rect::new(x + label_width + 10.0, y - 2.0, 64.0, 4.0);
-            let length = range.end - range.start;
-            let chosen = enabled.then(|| slider(ui, track)).flatten();
-            if let Some(part) = chosen {
-                // It is easy to get back to the default.
-                let default_part = (default - range.start) / length;
-                let value = if (part - default_part).abs() < 0.04 {
-                    default
-                } else {
-                    range.start + part * length
-                };
+            let left = x + label_width + 10.0;
+            let part = (value - range.start) / (range.end - range.start);
+            if let Some(part) = slider(ui, left, y, SLIDER_WIDTH, enabled.then_some(part)) {
+                let value = value_at(part, range, default);
                 action = Some(Action::SetDance(match label {
                     "Size" => Options {
                         size: value,
@@ -385,18 +389,7 @@ impl Launcher {
                     },
                 }));
             }
-            ui.fill(track, 2.0, SEGMENT);
-            if enabled {
-                let part = (value - range.start) / length;
-                let end = track.min.x + part * track.size().x;
-                let filled = Rect {
-                    min: track.min,
-                    max: Vec2::new(end, track.max.y),
-                };
-                ui.fill(filled, 2.0, MUTED);
-                ui.fill(Rect::new(end - 6.0, y - 6.0, 12.0, 12.0), 6.0, TEXT);
-            }
-            x = track.max.x + 18.0;
+            x = left + SLIDER_WIDTH + 18.0;
         }
         action
     }
@@ -496,10 +489,10 @@ impl Launcher {
 
         // A switch.
         let label_width = ui.width("HUD", SMALL);
-        let switch = Rect::new(x + label_width + 8.0, y - 9.0, 32.0, 18.0);
+        let left = x + label_width + 8.0;
         let whole = Rect {
             min: Vec2::new(x, y - 16.0),
-            max: Vec2::new(switch.max.x, y + 16.0),
+            max: Vec2::new(left + SWITCH_WIDTH, y + 16.0),
         };
         let response = ui.button(whole, whole);
         if response.clicked {
@@ -513,10 +506,7 @@ impl Launcher {
         ui.text("HUD", x, y, Align::Left, label_width + 1.0, style);
         let on = &mut self.animation.hud;
         approach(on, f32::from(self.saved.show_hud), seconds);
-        ui.fill(switch, 5.0, TRACK.lerp(TEXT, *on));
-        ui.outline(switch, 5.0, SEGMENT.lerp(TEXT, *on));
-        let thumb = Rect::new(switch.min.x + 3.0 + 14.0 * *on, y - 6.0, 12.0, 12.0);
-        ui.fill(thumb, 3.0, MUTED.lerp(BACKGROUND, *on));
+        switch(ui, left, y, *on);
 
         // The one button that stands out.
         let button = Rect::new(area.max.x - PADDING - 112.0, y - 18.0, 112.0, 36.0);
@@ -582,22 +572,6 @@ fn titles<T: ValueEnum>() -> Vec<String> {
     all.map(|option| title(option.clone())).collect()
 }
 
-/// Returns how far along `track` it is being dragged to, if it is.
-fn slider(ui: &mut Ui, track: Rect) -> Option<f32> {
-    let area = Rect {
-        min: track.min - Vec2::new(8.0, 12.0),
-        max: track.max + Vec2::new(8.0, 12.0),
-    };
-    ui.button(area, area);
-    // A quick click can be over before there is a frame to see it held in.
-    let [from, to] = match ui.mouse.click {
-        Some(ends) => ends,
-        None => [ui.mouse.pressed_at?, ui.mouse.position?],
-    };
-    let part = (to.x - track.min.x) / track.size().x;
-    area.contains(from).then(|| part.clamp(0.0, 1.0))
-}
-
 /// The colour of a difficulty, except that the hardest is lighter as it would
 /// be too dark to stand out.
 fn bright_difficulty(level: u8) -> Vec4 {
@@ -635,23 +609,6 @@ fn view_row(ui: &mut Ui, entry: &Entry, row: Rect, selected: bool, response: Res
     let names: Vec<_> = names.into_iter().filter(|name| !name.is_empty()).collect();
     let names = names.join("   ");
     ui.text(&names, left, lower, Align::Left, width, details);
-}
-
-/// Text that lights up under the mouse. Returns whether it was clicked.
-fn text_button(ui: &mut Ui, text: &str, x: f32, y: f32) -> bool {
-    let width = ui.width(text, SMALL);
-    let area = Rect::new(x - 8.0, y - 13.0, width + 16.0, 26.0);
-    let response = ui.button(area, area);
-    let bright = response.hovered || response.pressed;
-    if bright {
-        ui.fill(area, 6.0, HOVER);
-    }
-    let style = Style {
-        colour: if bright { TEXT } else { MUTED },
-        ..SMALL
-    };
-    ui.text(text, x, y, Align::Left, width + 1.0, style);
-    response.clicked
 }
 
 fn format_length(ms: u32) -> String {

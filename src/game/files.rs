@@ -17,6 +17,7 @@ const NAME_PREFIX: &str = "Rhythia.Resources.";
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
 pub struct GameFiles {
+    path: PathBuf,
     executable: Mmap,
     /// Where each file is in the executable.
     index: HashMap<String, (usize, usize)>,
@@ -39,7 +40,16 @@ impl GameFiles {
         // Windows doesn't allow a mapped file to be written to.
         let executable = unsafe { Mmap::map(&file) }.with_context(describe)?;
         let index = read_index(&executable).with_context(describe)?;
-        Ok(Self { executable, index })
+        Ok(Self {
+            path: path.to_owned(),
+            executable,
+            index,
+        })
+    }
+
+    /// Where the game's executable is.
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     /// Takes a name as in the game's settings, like "Fonts/default.ttf".
@@ -84,6 +94,8 @@ fn find_in(steam: &Path) -> Option<PathBuf> {
     libraries
         .iter()
         .map(|library| library.join("steamapps/common/rhythia/rhythia.exe"))
+        // So that it only has one kind of slash, as it is shown to the user.
+        .map(|path| path.components().collect::<PathBuf>())
         .find(|path| path.is_file())
 }
 

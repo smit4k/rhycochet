@@ -1,5 +1,6 @@
 //! The maps that can be chosen from.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::game::data_folder;
@@ -62,17 +63,65 @@ pub fn game_maps() -> Vec<Entry> {
             })
         })
         .collect();
-    entries.sort_by_cached_key(|entry| (entry.title.to_lowercase(), entry.length_ms));
+    sort(&mut entries);
     entries
+}
+
+fn sort(entries: &mut [Entry]) {
+    entries.sort_by_cached_key(|entry| (entry.title.to_lowercase(), entry.length_ms));
+}
+
+/// Lists the maps in a folder and any folders inside it. Any that can't be read
+/// are left out.
+pub fn maps_in(folder: &Path) -> Vec<Entry> {
+    let mut entries = Vec::new();
+    let mut folders = vec![folder.to_owned()];
+    while let Some(folder) = folders.pop() {
+        for file in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            let path = file.path();
+            // This is false for links to folders, which could go in circles.
+            if file.file_type().is_ok_and(|kind| kind.is_dir()) {
+                folders.push(path);
+                continue;
+            }
+            let extension = path.extension().unwrap_or_default();
+            if (extension.eq_ignore_ascii_case("sspm") || extension.eq_ignore_ascii_case("rhc"))
+                && let Ok(map) = Map::load(&path)
+            {
+                entries.push(Entry::from_map(&path, &map));
+            }
+        }
+    }
+    entries
+}
+
+/// Adds maps to a list of others, keeping it in order. Those that are the same
+/// as one that is there already are left out.
+pub fn merge(entries: &mut Vec<Entry>, others: Vec<Entry>) {
+    let name = |entry: &Entry| {
+        let details = [&entry.title, &entry.mappers, &entry.difficulty_name];
+        details.map(|text| text.to_lowercase())
+    };
+    let mut known: HashMap<_, Vec<u32>> = HashMap::new();
+    for entry in &*entries {
+        known.entry(name(entry)).or_default().push(entry.length_ms);
+    }
+    entries.extend(others.into_iter().filter(|entry| {
+        let lengths = known.get(&name(entry)).into_iter().flatten();
+        // The game doesn't always measure length in the same way.
+        !lengths
+            .into_iter()
+            .any(|&length| length.abs_diff(entry.length_ms) < 3000)
+    }));
+    sort(entries);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn search_needs_every_word() {
-        let entry = Entry {
+    fn entry() -> Entry {
+        Entry {
             path: PathBuf::new(),
             title: "Dendei - gabe power".to_owned(),
             mappers: "mm1678YT".to_owned(),
@@ -80,7 +129,33 @@ mod tests {
             difficulty_name: "Brain Dog?".to_owned(),
             star_rating: None,
             length_ms: 0,
+        }
+    }
+
+    #[test]
+    fn merging_leaves_out_copies() {
+        let with = |title: &str, length_ms| Entry {
+            title: title.to_owned(),
+            length_ms,
+            ..entry()
         };
+        let mut entries = vec![with("b", 60_000)];
+        merge(
+            &mut entries,
+            vec![
+                with("c", 0),
+                with("B", 59_500),
+                with("b", 90_000),
+                with("A", 0),
+            ],
+        );
+        let titles: Vec<_> = entries.iter().map(|entry| &*entry.title).collect();
+        assert_eq!(titles, ["A", "b", "b", "c"]);
+    }
+
+    #[test]
+    fn search_needs_every_word() {
+        let entry = entry();
         assert!(entry.matches(&[]));
         assert!(entry.matches(&["power", "mm1678yt", "dog"]));
         assert!(!entry.matches(&["power", "cat"]));

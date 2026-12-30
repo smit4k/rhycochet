@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use super::Look;
 use crate::dance::Options;
 use crate::library::Entry;
+use crate::settings::Settings;
 
 /// How many opened maps are remembered.
 const MAX_OPENED: usize = 20;
@@ -25,6 +26,9 @@ pub struct Saved {
     pub look: Look,
     pub show_hud: bool,
     pub dance: Options,
+    pub settings: Settings,
+    /// A folder with maps to list as well as those in the game's library.
+    pub maps_folder: Option<PathBuf>,
     /// The game's executable, if it had to be asked for.
     pub game: Option<PathBuf>,
 }
@@ -82,6 +86,8 @@ impl Saved {
             },
             show_hud: json["show_hud"].as_bool().unwrap_or(true),
             dance: dance_from_json(&json["dance"]),
+            settings: Settings::from_json(&json["settings"]),
+            maps_folder: path(&json["maps_folder"]),
             game: path(&json["game"]),
         }
     }
@@ -119,6 +125,8 @@ impl Saved {
                 "size": self.dance.size,
                 "length": self.dance.length,
             },
+            "settings": self.settings.to_json(),
+            "maps_folder": self.maps_folder.as_deref().map(text),
             "game": self.game.as_deref().map(text),
         })
     }
@@ -176,6 +184,7 @@ mod tests {
         assert_eq!(saved.look, Look::Stock);
         assert!(saved.show_hud && saved.opened.is_empty());
         assert_eq!(saved.dance, Options::default());
+        assert_eq!(saved.settings, Settings::default());
     }
 
     #[test]
@@ -192,6 +201,8 @@ mod tests {
                     size: 20.0,
                     length: 0.5,
                 },
+                settings: Settings::from_json(&json!({"volume": 0.5, "samples": 2})),
+                maps_folder: Some("maps".into()),
                 game: Some("rhythia.exe".into()),
             };
             assert_eq!(Saved::from_json(&saved.to_json()), saved);

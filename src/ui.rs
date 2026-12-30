@@ -410,13 +410,15 @@ impl Ui {
     }
 
     /// Draws everything since `begin`. If room was left for a picture, that is
-    /// where `picture` goes.
+    /// where `picture` goes. Without a background, it goes on top of what is
+    /// there already.
     pub fn draw(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         target: &wgpu::Texture,
         picture: Option<&wgpu::Texture>,
+        background: Option<Vec4>,
     ) {
         let everything_else = self.vertices.len() as u32;
         if let Some(area) = self.picture {
@@ -428,7 +430,10 @@ impl Ui {
         let size = Vec2::new(target.width() as f32, target.height() as f32);
         queue.write_buffer(&self.screen_size, 0, bytemuck::bytes_of(&size));
 
-        let [r, g, b, a] = theme::BACKGROUND.as_dvec4().to_array();
+        let load = background.map_or(wgpu::LoadOp::Load, |colour| {
+            let [r, g, b, a] = colour.as_dvec4().to_array();
+            wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a })
+        });
         let mut encoder = device.create_command_encoder(&Default::default());
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("ui"),
@@ -437,7 +442,7 @@ impl Ui {
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a }),
+                    load,
                     store: wgpu::StoreOp::Store,
                 },
             })],

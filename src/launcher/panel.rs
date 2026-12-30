@@ -1,11 +1,15 @@
 //! The settings, which are shown on top of everything else.
 
+use clap::ValueEnum;
 use glam::Vec2;
 
 use super::view::approach;
 use super::widgets::{SMALL, SWITCH_WIDTH, segments, slider, switch, text_button};
 use super::{Action, Launcher, Pick};
-use crate::settings::{Audio, FPS_LIMITS, Graphics, OFFSETS_MS, RESOLUTIONS, SAMPLES, Settings};
+use crate::settings::{
+    Audio, Encoder, FPS_LIMITS, Graphics, OFFSETS_MS, Quality, RESOLUTIONS, SAMPLES, Settings,
+    VIDEO_FPS, Video,
+};
 use crate::ui::theme::{BACKGROUND, BORDER, FAINT, HOVER, MUTED, PANEL, SEGMENT, TEXT};
 use crate::ui::{Align, Rect, Style, Ui, Weight};
 
@@ -22,6 +26,7 @@ const OFFSET_STEP_MS: f32 = 5.0;
 pub enum Tab {
     Graphics,
     Audio,
+    Recording,
     Folders,
 }
 
@@ -61,6 +66,7 @@ impl Launcher {
         for (i, (option, name)) in [
             (Tab::Graphics, "Graphics"),
             (Tab::Audio, "Audio"),
+            (Tab::Recording, "Recording"),
             (Tab::Folders, "Folders"),
         ]
         .into_iter()
@@ -96,6 +102,7 @@ impl Launcher {
         match tab {
             Tab::Graphics => self.view_graphics(ui, content, &mut changed.graphics, seconds),
             Tab::Audio => view_audio(ui, content, &mut changed.audio),
+            Tab::Recording => action = self.view_video(ui, content, &mut changed.video),
             Tab::Folders => action = self.view_folders(ui, content),
         }
         // Only what is on this page goes back to its default.
@@ -103,6 +110,7 @@ impl Launcher {
         match tab {
             Tab::Graphics => default.graphics = Settings::default().graphics,
             Tab::Audio => default.audio = Settings::default().audio,
+            Tab::Recording => default.video = Settings::default().video,
             Tab::Folders => {}
         }
         if settings != default && text_button(ui, "Use defaults", left, panel.max.y - 26.0) {
@@ -125,10 +133,7 @@ impl Launcher {
         let right = area.max.x;
         let y = label(ui, area, 0, "Resolution", "Scaled to fit the window");
         let mut names = vec!["Window".to_owned()];
-        names.extend(RESOLUTIONS.map(|[_, height]| match height {
-            2160 => "4K".to_owned(),
-            _ => format!("{height}p"),
-        }));
+        names.extend(RESOLUTIONS.map(resolution_name));
         let chosen = match graphics.resolution {
             None => Some(0),
             chosen => {
@@ -180,8 +185,8 @@ impl Launcher {
                 &mut graphics.vsync,
             ),
             (
-                "FPS counter",
-                "In the bottom right while playing",
+                "Show FPS",
+                "Also shows how long each frame takes to prepare",
                 &mut graphics.show_fps,
             ),
         ]
@@ -198,6 +203,62 @@ impl Launcher {
             approach(position, f32::from(*on), seconds);
             switch(ui, right - SWITCH_WIDTH, y, *position);
         }
+    }
+
+    fn view_video(&self, ui: &mut Ui, area: Rect, video: &mut Video) -> Option<Action> {
+        let right = area.max.x;
+        let y = label(ui, area, 0, "Resolution", "");
+        let names = RESOLUTIONS.map(resolution_name);
+        let chosen = RESOLUTIONS.iter().position(|&r| r == video.resolution);
+        if let Some(i) = segments(ui, right, y, &names, chosen) {
+            video.resolution = RESOLUTIONS[i];
+        }
+        let y = label(ui, area, 1, "Frames per second", "");
+        let names = VIDEO_FPS.map(|fps| fps.to_string());
+        let chosen = VIDEO_FPS.iter().position(|&fps| fps == video.fps);
+        if let Some(i) = segments(ui, right, y, &names, chosen) {
+            video.fps = VIDEO_FPS[i];
+        }
+        let y = label(ui, area, 2, "Quality", "Higher makes larger files");
+        let all = Quality::value_variants();
+        let names = ["Low", "Medium", "High"].map(str::to_owned);
+        let chosen = all.iter().position(|&quality| quality == video.quality);
+        if let Some(i) = segments(ui, right, y, &names, chosen) {
+            video.quality = all[i];
+        }
+        let help = "CPU works everywhere. GPU leaves the CPU free";
+        let y = label(ui, area, 3, "Encoder", help);
+        let all = Encoder::value_variants();
+        let names = ["CPU", "GPU"].map(str::to_owned);
+        let chosen = all.iter().position(|&encoder| encoder == video.encoder);
+        if let Some(i) = segments(ui, right, y, &names, chosen) {
+            video.encoder = all[i];
+        }
+
+        let mut action = None;
+        let folder = self.saved.videos_folder();
+        let y = label(ui, area, 4, "Save to", &folder.to_string_lossy());
+        let mut x = right - ui.width("Change…", SMALL);
+        if text_button(ui, "Change…", x, y) {
+            action = Some(Action::Pick(Pick::VideosFolder));
+        }
+        if self.saved.videos_folder.is_some() {
+            x -= ui.width("Reset", SMALL) + 16.0;
+            if text_button(ui, "Reset", x, y) {
+                action = Some(Action::ResetVideosFolder);
+            }
+        }
+        let ffmpeg = self.ffmpeg.as_ref();
+        let help = ffmpeg.map_or(
+            "Needed to record. It is free from ffmpeg.org".into(),
+            |path| path.to_string_lossy(),
+        );
+        let y = label(ui, area, 5, "ffmpeg", &help);
+        let x = right - ui.width("Change…", SMALL);
+        if text_button(ui, "Change…", x, y) {
+            action = Some(Action::Pick(Pick::Ffmpeg));
+        }
+        action
     }
 
     fn view_folders(&self, ui: &mut Ui, area: Rect) -> Option<Action> {
@@ -257,6 +318,13 @@ fn view_audio(ui: &mut Ui, area: Rect, audio: &mut Audio) {
     if let Some(part) = slider(ui, x, y, SLIDER_WIDTH, Some(part)) {
         let offset = start + part * (end - start);
         audio.offset_ms = (offset / OFFSET_STEP_MS).round() * OFFSET_STEP_MS;
+    }
+}
+
+fn resolution_name([_, height]: [u32; 2]) -> String {
+    match height {
+        2160 => "4K".to_owned(),
+        _ => format!("{height}p"),
     }
 }
 

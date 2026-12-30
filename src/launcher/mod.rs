@@ -11,20 +11,22 @@ use std::sync::mpsc::{Sender, channel};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
+use clap::ValueEnum;
 use glam::Vec2;
 use winit::event_loop::EventLoopProxy;
 use winit::keyboard::{Key, NamedKey};
 use winit::window::Window;
 
-use crate::app::{Display, Scene};
+use crate::app::Display;
 use crate::audio::Song;
 use crate::dance::Options;
 use crate::game::{Game, GameFiles, Profile};
 use crate::library::{self, Entry};
 use crate::map::Map;
-use crate::render::Stage;
+use crate::record::{self, Job, Recording};
 use crate::render::renderer::Renderer;
-use crate::settings::Settings;
+use crate::render::{Scene, Stage};
+use crate::settings::{Settings, Video};
 use crate::ui::Ui;
 use crate::ui::theme::BACKGROUND;
 use panel::Tab;
@@ -33,6 +35,25 @@ use saved::Saved;
 /// What the launcher was last set to.
 pub fn saved_settings() -> Settings {
     Saved::load().settings
+}
+
+/// What recording needs to know that the launcher was last set to.
+pub struct SavedRecording {
+    pub video: Video,
+    pub samples: u32,
+    pub folder: PathBuf,
+    /// `None` if it couldn't be found.
+    pub ffmpeg: Option<PathBuf>,
+}
+
+pub fn saved_recording() -> SavedRecording {
+    let saved = Saved::load();
+    SavedRecording {
+        video: saved.settings.video,
+        samples: saved.settings.graphics.samples,
+        folder: saved.videos_folder(),
+        ffmpeg: saved.ffmpeg(),
+    }
 }
 
 /// Something that was being done in the background is finished.
@@ -50,6 +71,8 @@ pub enum Pick {
     Settings,
     Game,
     MapsFolder,
+    VideosFolder,
+    Ffmpeg,
 }
 
 /// Where the game settings to use come from.
@@ -83,7 +106,22 @@ enum Action {
     SetDance(Options),
     SetSettings(Settings),
     RemoveMapsFolder,
+    ResetVideosFolder,
+    SetMode(Mode),
+    CancelRecording,
+    ShowRecorded,
+    DismissRecorded,
     Play,
+}
+
+/// What to do with the selected map.
+#[derive(Clone, Copy, Debug, Default, PartialEq, ValueEnum)]
+enum Mode {
+    /// Play it in this window
+    #[default]
+    Watch,
+    /// Save it as a video
+    Record,
 }
 
 /// A list of choices, one of which can be open.
@@ -91,6 +129,7 @@ enum Action {
 enum Menu {
     Style,
     Cursor,
+    Mode,
 }
 
 /// The map being shown.
@@ -123,8 +162,8 @@ pub struct Launcher {
     /// Whether a file is being dragged over the window.
     pub dragging_file: bool,
     animation: view::Animation,
-    /// What is open, and where its left is.
-    menu: Option<(Menu, f32)>,
+    /// What is open, and where its bottom left is.
+    menu: Option<(Menu, Vec2)>,
     /// The page of the settings that is open.
     tab: Option<Tab>,
     /// The kinds of anti-aliasing that can be used.
@@ -132,6 +171,13 @@ pub struct Launcher {
     /// Whether something changed that hasn't been saved, as it could still be
     /// being dragged.
     unsaved: bool,
+    /// `None` if it couldn't be found.
+    ffmpeg: Option<PathBuf>,
+    /// Whether to say that it couldn't be, as it is needed.
+    needs_ffmpeg: bool,
+    recording: Option<Job>,
+    /// The last video, until the user has seen that it is done.
+    recorded: Option<PathBuf>,
     decoder: Sender<(PathBuf, Option<Vec<u8>>)>,
     proxy: EventLoopProxy<Message>,
 }
@@ -155,8 +201,12 @@ impl Launcher {
             animation: view::Animation::new(&saved),
             menu: None,
             tab: None,
-            sample_counts: display.sample_counts.clone(),
+            sample_counts: display.gpu.sample_counts.clone(),
             unsaved: false,
+            ffmpeg: saved.ffmpeg(),
+            needs_ffmpeg: false,
+            recording: None,
+            recorded: None,
             decoder: start_decoder(proxy.clone()),
             proxy,
             saved,
@@ -237,7 +287,11 @@ impl Launcher {
             Profile::default()
         });
         let game = Game { files, profile };
-        self.renderer = Some(display.renderer(&game, self.saved.settings.graphics.samples)?);
+        self.renderer = Some(
+            display
+                .gpu
+                .renderer(&game, self.saved.settings.graphics.samples)?,
+        );
         self.game = Some(game);
         self.update_stage()
     }
@@ -250,7 +304,7 @@ impl Launcher {
             // The files it uses could be missing.
             let renderer = game
                 .note_colours()
-                .and_then(|_| display.renderer(game, samples));
+                .and_then(|_| display.gpu.renderer(game, samples));
             match renderer {
                 Ok(renderer) => self.renderer = Some(renderer),
                 Err(error) => {
@@ -271,14 +325,19 @@ impl Launcher {
         if samples != previous.graphics.samples
             && let Some(game) = &self.game
         {
-            self.renderer = Some(display.renderer(game, samples)?);
+            self.renderer = Some(display.gpu.renderer(game, samples)?);
         }
         Ok(())
     }
 
     /// Has to be called when the map, look or song changes.
     fn update_stage(&mut self) -> Result<()> {
-        self.stage = match (&self.selected, &self.game) {
+        self.stage = self.new_stage()?;
+        Ok(())
+    }
+
+    fn new_stage(&self) -> Result<Option<Stage>> {
+        Ok(match (&self.selected, &self.game) {
             (Some(selected), Some(game)) => {
                 let map = &selected.map;
                 let song_ms = selected.song.as_ref().map_or(0.0, Song::duration_ms);
@@ -294,8 +353,54 @@ impl Launcher {
                 Some(stage)
             }
             _ => None,
+        })
+    }
+
+    /// Starts saving the selected map as a video, in the background.
+    fn record(&mut self, display: &Display) -> Result<()> {
+        self.play_when_ready = false;
+        if self.recording.is_some() {
+            return Ok(());
+        }
+        self.error = None;
+        self.recorded = None;
+        self.ffmpeg = self.saved.ffmpeg();
+        self.needs_ffmpeg = self.ffmpeg.is_none();
+        let Some(ffmpeg) = self.ffmpeg.clone() else {
+            return Ok(());
         };
+        let selected = self.selected.as_ref().context("no map is selected")?;
+        let song = selected.song.clone().context("the song isn't ready")?;
+        let title = selected.map.title.clone();
+        let game = self.game.as_ref().context("there is nothing to show")?;
+        let samples = self.saved.settings.graphics.samples;
+        let scene = Scene {
+            renderer: display.gpu.renderer(game, samples)?,
+            stage: self.new_stage()?.context("there is nothing to show")?,
+        };
+        let recording = Recording {
+            scene,
+            song,
+            video: self.saved.settings.video,
+            ffmpeg,
+            output: record::output_in(&self.saved.videos_folder(), &title),
+        };
+        self.recording = Some(Job::start(recording, title, display.gpu.clone()));
         Ok(())
+    }
+
+    /// Notices when a recording has ended.
+    fn check_recording(&mut self) {
+        if let Some(job) = &mut self.recording
+            && let Some(result) = job.result()
+        {
+            match result {
+                Ok(true) => self.recorded = Some(job.output.clone()),
+                Ok(false) => {}
+                Err(error) => self.error = Some(format!("{error:#}")),
+            }
+            self.recording = None;
+        }
     }
 
     /// Selects a map that is in the list.
@@ -315,6 +420,7 @@ impl Launcher {
             since: Instant::now(),
         });
         self.play_when_ready = false;
+        self.needs_ffmpeg = false;
         self.error = None;
         self.saved.selected = Some(path.to_owned());
         self.saved.save();
@@ -392,6 +498,18 @@ impl Launcher {
             }
             Message::Picked(Pick::MapsFolder, folder) => {
                 self.set_maps_folder(Some(folder));
+                Ok(())
+            }
+            Message::Picked(Pick::VideosFolder, folder) => {
+                self.saved.videos_folder = Some(folder);
+                self.saved.save();
+                Ok(())
+            }
+            Message::Picked(Pick::Ffmpeg, path) => {
+                self.saved.ffmpeg = Some(path);
+                self.saved.save();
+                self.ffmpeg = self.saved.ffmpeg();
+                self.needs_ffmpeg = false;
                 Ok(())
             }
             Message::Listed(folder, maps) => {
@@ -473,12 +591,13 @@ impl Launcher {
         target: &wgpu::Texture,
         size: Vec2,
     ) -> bool {
+        self.check_recording();
         let (action, preview_size) = self.view(ui, size);
         self.draw_preview(display, preview_size);
         let preview = self.stage.as_ref().and(self.preview.as_ref());
         ui.draw(
-            &display.device,
-            &display.queue,
+            &display.gpu.device,
+            &display.gpu.queue,
             target,
             preview,
             Some(BACKGROUND),
@@ -512,6 +631,33 @@ impl Launcher {
                 self.set_maps_folder(None);
                 Ok(())
             }
+            Some(Action::ResetVideosFolder) => {
+                self.saved.videos_folder = None;
+                self.saved.save();
+                Ok(())
+            }
+            Some(Action::SetMode(mode)) => {
+                self.saved.mode = mode;
+                self.saved.save();
+                self.play_when_ready = false;
+                Ok(())
+            }
+            Some(Action::CancelRecording) => {
+                if let Some(job) = &self.recording {
+                    job.cancel();
+                }
+                Ok(())
+            }
+            Some(Action::ShowRecorded) => {
+                if let Some(path) = &self.recorded {
+                    record::show_in_folder(path);
+                }
+                Ok(())
+            }
+            Some(Action::DismissRecorded) => {
+                self.recorded = None;
+                Ok(())
+            }
             Some(Action::Play) => {
                 self.play_when_ready = self.can_play();
                 Ok(())
@@ -526,7 +672,14 @@ impl Launcher {
             self.saved.save();
         }
         let ready = self.selected.as_ref().is_some_and(|s| s.song.is_some());
-        self.play_when_ready && ready && self.can_play()
+        let start = self.play_when_ready && ready && self.can_play();
+        if start && self.saved.mode == Mode::Record {
+            if let Err(error) = self.record(display) {
+                self.show_error(&error);
+            }
+            return false;
+        }
+        start
     }
 
     fn draw_preview(&mut self, display: &Display, [width, height]: [u32; 2]) {
@@ -537,7 +690,7 @@ impl Launcher {
         };
         let texture = match self.preview.take() {
             Some(texture) if (texture.width(), texture.height()) == (width, height) => texture,
-            _ => display.picture(width, height),
+            _ => display.gpu.picture(width, height),
         };
         let texture = self.preview.insert(texture);
 
@@ -546,7 +699,7 @@ impl Launcher {
         let start_ms = f64::from(first_note) - 1000.0;
         let elapsed_ms = selected.since.elapsed().as_secs_f64() * 1000.0;
         let time_ms = start_ms + elapsed_ms % (stage.length_ms() - start_ms).max(1.0);
-        let (device, queue) = (&display.device, &display.queue);
+        let (device, queue) = (&display.gpu.device, &display.gpu.queue);
         renderer.draw(device, queue, texture, stage, time_ms);
     }
 
@@ -607,10 +760,14 @@ fn pick_file(pick: Pick, window: &Window, proxy: EventLoopProxy<Message>) {
             .set_title("Where is rhythia.exe?")
             .add_filter("Rhythia", &["exe"]),
         Pick::MapsFolder => dialog.set_title("Choose a folder with maps"),
+        Pick::VideosFolder => dialog.set_title("Choose where to save videos"),
+        Pick::Ffmpeg => dialog
+            .set_title("Where is ffmpeg.exe?")
+            .add_filter("ffmpeg", &["exe"]),
     };
     std::thread::spawn(move || {
         let path = match pick {
-            Pick::MapsFolder => dialog.pick_folder(),
+            Pick::MapsFolder | Pick::VideosFolder => dialog.pick_folder(),
             _ => dialog.pick_file(),
         };
         if let Some(path) = path {

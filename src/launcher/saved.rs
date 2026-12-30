@@ -3,13 +3,13 @@
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use clap::ValueEnum;
 use serde_json::{Value, json};
 
-use super::Look;
+use super::{Look, Mode};
 use crate::dance::Options;
 use crate::library::Entry;
-use crate::settings::Settings;
+use crate::record;
+use crate::settings::{Settings, name, named};
 
 /// How many opened maps are remembered.
 const MAX_OPENED: usize = 20;
@@ -29,6 +29,12 @@ pub struct Saved {
     pub settings: Settings,
     /// A folder with maps to list as well as those in the game's library.
     pub maps_folder: Option<PathBuf>,
+    /// What the button that stands out does.
+    pub mode: Mode,
+    /// Where to save videos, if it isn't the usual place.
+    pub videos_folder: Option<PathBuf>,
+    /// Where ffmpeg is, if it had to be asked for.
+    pub ffmpeg: Option<PathBuf>,
     /// The game's executable, if it had to be asked for.
     pub game: Option<PathBuf>,
 }
@@ -52,6 +58,17 @@ impl Saved {
         {
             let _ = std::fs::write(&file, format!("{:#}", self.to_json()));
         }
+    }
+
+    pub fn videos_folder(&self) -> PathBuf {
+        let folder = self.videos_folder.clone();
+        folder.unwrap_or_else(record::default_folder)
+    }
+
+    /// Finds ffmpeg, if it is anywhere.
+    pub fn ffmpeg(&self) -> Option<PathBuf> {
+        let chosen = self.ffmpeg.clone().filter(|path| path.is_file());
+        chosen.or_else(record::find_ffmpeg)
     }
 
     pub fn add_opened(&mut self, entry: Entry) {
@@ -88,6 +105,9 @@ impl Saved {
             dance: dance_from_json(&json["dance"]),
             settings: Settings::from_json(&json["settings"]),
             maps_folder: path(&json["maps_folder"]),
+            mode: named(&json["mode"]),
+            videos_folder: path(&json["videos_folder"]),
+            ffmpeg: path(&json["ffmpeg"]),
             game: path(&json["game"]),
         }
     }
@@ -127,6 +147,9 @@ impl Saved {
             },
             "settings": self.settings.to_json(),
             "maps_folder": self.maps_folder.as_deref().map(text),
+            "mode": name(self.mode),
+            "videos_folder": self.videos_folder.as_deref().map(text),
+            "ffmpeg": self.ffmpeg.as_deref().map(text),
             "game": self.game.as_deref().map(text),
         })
     }
@@ -144,17 +167,6 @@ fn dance_from_json(json: &Value) -> Options {
         size: number("size", SIZES, default.size),
         length: number("length", LENGTHS, default.length),
     }
-}
-
-/// What an option is called, both here and on the command line.
-pub fn name(option: impl ValueEnum) -> String {
-    let value = option.to_possible_value();
-    value.map_or(String::new(), |value| value.get_name().to_owned())
-}
-
-fn named<T: ValueEnum + Default>(json: &Value) -> T {
-    let name = json.as_str().unwrap_or_default();
-    T::from_str(name, true).unwrap_or_default()
 }
 
 fn file() -> Option<PathBuf> {
@@ -203,6 +215,9 @@ mod tests {
                 },
                 settings: Settings::from_json(&json!({"volume": 0.5, "samples": 2})),
                 maps_folder: Some("maps".into()),
+                mode: Mode::Record,
+                videos_folder: Some("videos".into()),
+                ffmpeg: Some("ffmpeg.exe".into()),
                 game: Some("rhythia.exe".into()),
             };
             assert_eq!(Saved::from_json(&saved.to_json()), saved);

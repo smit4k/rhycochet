@@ -12,3 +12,9 @@ pub(crate) mod text;
 
 pub use renderer::Renderer;
 pub use stage::Stage;
+
+/// Everything needed to draw a map being played.
+pub struct Scene {
+    pub renderer: Renderer,
+    pub stage: Stage,
+}

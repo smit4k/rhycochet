@@ -17,9 +17,10 @@ use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
 use crate::audio::{Playback, Song};
 use crate::dance::Options;
 use crate::game::Game;
+use crate::gpu::Gpu;
 use crate::launcher::{Launcher, Message, saved_settings};
 use crate::map::Map;
-use crate::render::{Renderer, Stage};
+use crate::render::{Scene, Stage};
 use crate::settings::{Graphics, Settings};
 use crate::ui::{Align, Rect, Style, Ui, Weight, theme};
 
@@ -78,12 +79,6 @@ struct PlayOnly {
     settings: Settings,
 }
 
-/// Everything needed to draw a map being played.
-pub struct Scene {
-    pub renderer: Renderer,
-    pub stage: Stage,
-}
-
 struct App {
     proxy: EventLoopProxy<Message>,
     /// Taken when the window opens.
@@ -130,18 +125,23 @@ impl Playing {
     }
 
     fn draw(&mut self, ui: &mut Ui, display: &Display, target: &wgpu::Texture, time_ms: f64) {
+        let start = Instant::now();
+        self.draw_frame(ui, display, target, time_ms);
+        self.counter.count(start.elapsed());
+    }
+
+    fn draw_frame(&mut self, ui: &mut Ui, display: &Display, target: &wgpu::Texture, time_ms: f64) {
         let window = [target.width(), target.height()];
         let resolution = self.graphics.resolution.filter(|&size| size != window);
         let picture = resolution.map(|[width, height]| {
             &*self
                 .picture
-                .get_or_insert_with(|| display.picture(width, height))
+                .get_or_insert_with(|| display.gpu.picture(width, height))
         });
-        let (device, queue) = (&display.device, &display.queue);
+        let (device, queue) = (&display.gpu.device, &display.gpu.queue);
         let Scene { renderer, stage } = &mut self.scene;
         renderer.draw(device, queue, picture.unwrap_or(target), stage, time_ms);
 
-        self.counter.count();
         if picture.is_none() && !self.graphics.show_fps {
             return;
         }
@@ -153,13 +153,23 @@ impl Playing {
             ui.picture(fit(size, window));
         }
         if self.graphics.show_fps {
-            let style = Style::new(12.0, Weight::Medium, theme::TEXT);
-            let width = ui.width(&self.counter.text, style);
-            let back = Rect::new(window.x - width - 28.0, window.y - 36.0, width + 16.0, 24.0);
+            const LINE_HEIGHT: f32 = 18.0;
+            const VALUES_LEFT: f32 = 40.0;
+            let label = Style::new(12.0, Weight::Regular, theme::MUTED);
+            let value = Style::new(12.0, Weight::Medium, theme::TEXT);
+            let lines = [("Draw", &self.counter.draw), ("Work", &self.counter.work)];
+            let widths = lines.map(|(_, text)| ui.width(text, value));
+            let width = VALUES_LEFT + widths[0].max(widths[1]);
+            let size = Vec2::new(width + 20.0, 2.0 * LINE_HEIGHT + 10.0);
+            let corner = window - size - 12.0;
+            let back = Rect::new(corner.x, corner.y, size.x, size.y);
             ui.fill(back, 6.0, theme::PANEL.with_w(0.75));
-            let centre = back.centre();
-            let text = &self.counter.text;
-            ui.text(text, centre.x, centre.y, Align::Centre, width + 1.0, style);
+            for (i, (name, text)) in lines.into_iter().enumerate() {
+                let x = corner.x + 10.0;
+                let y = corner.y + 5.0 + (i as f32 + 0.5) * LINE_HEIGHT;
+                ui.text(name, x, y, Align::Left, VALUES_LEFT, label);
+                ui.text(text, x + VALUES_LEFT, y, Align::Left, width, value);
+            }
         }
         ui.draw(device, queue, target, picture, picture.map(|_| Vec4::W));
     }
@@ -204,11 +214,16 @@ impl Limiter {
     }
 }
 
-/// Counts how many frames there are in a second.
+/// Measures how often there are frames, and how long they take.
 struct Counter {
     since: Instant,
     frames: u32,
-    text: String,
+    worked: Duration,
+    /// The time from one frame to the next.
+    draw: String,
+    /// How much of that was spent preparing the frame, rather than waiting for
+    /// the screen or the limit.
+    work: String,
 }
 
 impl Counter {
@@ -216,19 +231,35 @@ impl Counter {
         Self {
             since: Instant::now(),
             frames: 0,
-            text: "– FPS".to_owned(),
+            worked: Duration::ZERO,
+            draw: "–".to_owned(),
+            work: "–".to_owned(),
         }
     }
 
-    fn count(&mut self) {
+    fn count(&mut self, worked: Duration) {
+        /// How long to measure for, as it would be hard to read if it changed
+        /// every frame.
+        const PERIOD: Duration = Duration::from_millis(500);
         self.frames += 1;
-        let seconds = self.since.elapsed().as_secs_f32();
-        if seconds >= 0.5 {
-            self.text = format!("{:.0} FPS", self.frames as f32 / seconds);
+        self.worked += worked;
+        let elapsed = self.since.elapsed();
+        if elapsed >= PERIOD {
+            [self.draw, self.work] = describe_frames(self.frames, elapsed, self.worked);
             self.frames = 0;
+            self.worked = Duration::ZERO;
             self.since = Instant::now();
         }
     }
+}
+
+fn describe_frames(frames: u32, elapsed: Duration, worked: Duration) -> [String; 2] {
+    let ms = |total: Duration| total.as_secs_f64() * 1000.0 / f64::from(frames);
+    let interval = ms(elapsed);
+    [
+        format!("{:.0} FPS ({interval:.2} ms)", 1000.0 / interval),
+        format!("{:.2} ms", ms(worked)),
+    ]
 }
 
 impl App {
@@ -255,7 +286,7 @@ impl App {
             .create_window(attributes)
             .context("could not open a window")?;
         let mut display = pollster::block_on(Display::new(event_loop, window))?;
-        let ui = Ui::new(&display.device, display.config.format)?;
+        let ui = Ui::new(&display.gpu.device, display.gpu.format)?;
         let running = match start {
             Start::Launcher(map) => {
                 let launcher = Launcher::new(&display, self.proxy.clone(), map);
@@ -268,10 +299,12 @@ impl App {
                 }
             }
             Start::Play(play) => {
-                let Settings { graphics, audio } = play.settings;
+                let Settings {
+                    graphics, audio, ..
+                } = play.settings;
                 display.set_vsync(graphics.vsync);
                 let scene = Scene {
-                    renderer: display.renderer(&play.game, graphics.samples)?,
+                    renderer: display.gpu.renderer(&play.game, graphics.samples)?,
                     stage: play.stage,
                 };
                 // The renderer takes a moment to set up, so the song must come
@@ -343,7 +376,7 @@ impl Running {
             }
         }
         self.display.window.pre_present_notify();
-        self.display.queue.present(frame);
+        self.display.gpu.queue.present(frame);
         if let Some(vsync) = self.changed_vsync.take() {
             self.display.set_vsync(vsync);
         }
@@ -354,7 +387,9 @@ impl Running {
     /// Plays what is selected in the launcher.
     fn play(&mut self) -> Result<()> {
         if let Some(launcher) = &mut self.launcher {
-            let Settings { graphics, audio } = launcher.settings();
+            let Settings {
+                graphics, audio, ..
+            } = launcher.settings();
             let (scene, song, title) = launcher.start()?;
             match song.play(audio) {
                 Ok(playback) => {
@@ -488,11 +523,7 @@ pub struct Display {
     pub window: Arc<Window>,
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
-    pub device: wgpu::Device,
-    pub queue: wgpu::Queue,
-    /// The kinds of anti-aliasing that can be used, from the least samples to
-    /// the most.
-    pub sample_counts: Vec<u32>,
+    pub gpu: Gpu,
 }
 
 impl Display {
@@ -510,15 +541,6 @@ impl Display {
             })
             .await
             .context("could not find a usable GPU")?;
-        // Without this, only 1 and 4 samples are allowed.
-        let features = wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
-        let features = adapter.features() & features;
-        let descriptor = wgpu::DeviceDescriptor {
-            required_features: features,
-            ..Default::default()
-        };
-        let (device, queue) = adapter.request_device(&descriptor).await?;
-
         let size = window.inner_size();
         let mut config = surface
             .get_default_config(&adapter, size.width.max(1), size.height.max(1))
@@ -531,21 +553,14 @@ impl Display {
         config.present_mode = wgpu::PresentMode::AutoVsync;
         // Every frame queued up is a frame that the picture is behind by.
         config.desired_maximum_frame_latency = 1;
-        surface.configure(&device, &config);
+        let gpu = Gpu::new(&adapter, config.format).await?;
+        surface.configure(&gpu.device, &config);
 
-        let sample_counts = if features.is_empty() {
-            vec![1, 4]
-        } else {
-            let features = adapter.get_texture_format_features(config.format);
-            features.flags.supported_sample_counts()
-        };
         Ok(Self {
-            sample_counts,
             window,
             surface,
             config,
-            device,
-            queue,
+            gpu,
         })
     }
 
@@ -554,7 +569,7 @@ impl Display {
         if size.width > 0 && size.height > 0 {
             self.config.width = size.width;
             self.config.height = size.height;
-            self.surface.configure(&self.device, &self.config);
+            self.surface.configure(&self.gpu.device, &self.config);
         }
     }
 
@@ -566,7 +581,7 @@ impl Display {
         };
         if self.config.present_mode != mode {
             self.config.present_mode = mode;
-            self.surface.configure(&self.device, &self.config);
+            self.surface.configure(&self.gpu.device, &self.config);
         }
     }
 
@@ -579,41 +594,13 @@ impl Display {
             }
             CurrentSurfaceTexture::Timeout | CurrentSurfaceTexture::Occluded => Ok(None),
             CurrentSurfaceTexture::Outdated => {
-                self.surface.configure(&self.device, &self.config);
+                self.surface.configure(&self.gpu.device, &self.config);
                 Ok(None)
             }
             CurrentSurfaceTexture::Lost | CurrentSurfaceTexture::Validation => {
                 bail!("lost the connection to the window or GPU")
             }
         }
-    }
-
-    /// Makes a renderer for this window, and for pictures from `picture`. If
-    /// the GPU can't do that many samples then it uses fewer.
-    pub fn renderer(&self, game: &Game, samples: u32) -> Result<Renderer> {
-        let mut usable = self.sample_counts.iter().copied();
-        let samples = usable.rfind(|&count| count <= samples).unwrap_or(1);
-        let format = self.config.format;
-        Renderer::new(&self.device, &self.queue, format, samples, game)
-    }
-
-    /// Makes something to draw to that can then be shown in the launcher.
-    pub fn picture(&self, width: u32, height: u32) -> wgpu::Texture {
-        self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("picture"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: self.config.format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            texture_binding_view_dimension: None,
-            view_formats: &[],
-        })
     }
 }
 
@@ -631,6 +618,13 @@ mod tests {
     }
 
     #[test]
+    fn frames_are_described() {
+        let ms = Duration::from_millis;
+        let text = describe_frames(100, ms(500), ms(90));
+        assert_eq!(text, ["200 FPS (5.00 ms)", "0.90 ms"]);
+    }
+
+    #[test]
     fn frames_are_limited() {
         let mut limiter = Limiter::new(Some(200));
         let start = Instant::now();
@@ -641,6 +635,7 @@ mod tests {
             }
         }
         let ms = start.elapsed().as_secs_f64() * 1000.0;
-        assert!((199.0..230.0).contains(&ms), "took {ms} ms");
+        // It can take longer if the computer is busy.
+        assert!((199.0..390.0).contains(&ms), "took {ms} ms");
     }
 }

@@ -14,4 +14,4 @@
 - [ ] Skin and replay folders
 - [ ] Discord Rich Presence
 - [ ] Judge which notes are hit
-- [ ] Export to MP4
+- [x] Export to MP4

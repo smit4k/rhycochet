@@ -1,18 +1,20 @@
 //! Audio playback, and the clock that keeps the picture in time with it.
 
-use std::io::Cursor;
+use std::fs::File;
+use std::io::{BufWriter, Cursor, Write};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use kira::sound::PlaybackState;
 use kira::sound::static_sound::{StaticSoundData, StaticSoundHandle};
-use kira::{AudioManager, AudioManagerSettings, Decibels};
+use kira::{AudioManager, AudioManagerSettings, Decibels, Frame};
 
 use crate::settings::Audio;
 
 /// Time between playback starting and the song starting, the same as in
 /// the open-source client by default.
-const LEAD_IN: Duration = Duration::from_millis(1500);
+pub const LEAD_IN: Duration = Duration::from_millis(1500);
 
 /// How far the position kira reports is ahead of what can be heard. It is that
 /// of the samples being handed to the system, which are then buffered for a
@@ -39,6 +41,25 @@ impl Song {
         self.0
             .as_ref()
             .map_or(0.0, |sound| sound.duration().as_secs_f64() * 1000.0)
+    }
+
+    /// Saves the sound of a video as pairs of 32-bit floats, starting with the
+    /// lead-in. Returns the sample rate, or `None` if there isn't any sound.
+    pub fn write_samples(&self, path: &Path, seconds: f64) -> std::io::Result<Option<u32>> {
+        let Some(sound) = &self.0 else {
+            return Ok(None);
+        };
+        let samples = |seconds: f64| (seconds * f64::from(sound.sample_rate)).round() as usize;
+        let lead_in = std::iter::repeat_n(&Frame::ZERO, samples(LEAD_IN.as_secs_f64()));
+        let end = std::iter::repeat(&Frame::ZERO);
+        let all = lead_in.chain(&*sound.frames).chain(end);
+        let mut file = BufWriter::new(File::create(path)?);
+        for frame in all.take(samples(seconds)) {
+            file.write_all(&frame.left.to_le_bytes())?;
+            file.write_all(&frame.right.to_le_bytes())?;
+        }
+        file.flush()?;
+        Ok(Some(sound.sample_rate))
     }
 
     /// Starts playing on the default output device.

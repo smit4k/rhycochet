@@ -6,11 +6,12 @@ use clap::ValueEnum;
 use glam::{Vec2, Vec4};
 
 use super::panel::{Switches, Tab};
-use super::saved::{LENGTHS, SIZES, Saved, name};
+use super::saved::{LENGTHS, SIZES, Saved};
 use super::widgets::{SMALL, SWITCH_WIDTH, slider, switch, text_button, value_at};
-use super::{Action, Launcher, Look, Menu, Pick};
+use super::{Action, Launcher, Look, Menu, Mode, Pick};
 use crate::dance::{self, Cursor, Options};
 use crate::library::Entry;
+use crate::settings::name;
 use crate::ui::theme::{
     self, BACKGROUND, BORDER, FAINT, HOVER, MUTED, PANEL, RED, SEGMENT, TEXT, TRACK,
 };
@@ -24,6 +25,8 @@ const CONTROLS_HEIGHT: f32 = 104.0;
 /// How far each row of controls is from the top of them all.
 const CONTROL_ROWS: [f32; 2] = [32.0, 74.0];
 const MENU_WIDTH: f32 = 300.0;
+/// How tall the panel for a recording is.
+const RECORDING_HEIGHT: f32 = 44.0;
 const MENU_ROW_HEIGHT: f32 = 28.0;
 const ROW_HEIGHT: f32 = 48.0;
 const ROW_SPACING: f32 = 4.0;
@@ -101,9 +104,8 @@ impl Launcher {
         action = self.view_dance(ui, controls).or(action);
         action = self.view_controls(ui, controls, seconds).or(action);
         ui.mouse = mouse;
-        if let Some((menu, left)) = menu {
-            let bottom = controls.min.y + CONTROL_ROWS[0] - 20.0;
-            action = self.view_menu(ui, menu, Vec2::new(left, bottom)).or(action);
+        if let Some((menu, corner)) = menu {
+            action = self.view_menu(ui, menu, corner).or(action);
         }
         if let Some(tab) = tab {
             action = self.view_settings(ui, size, tab, seconds).or(action);
@@ -288,8 +290,22 @@ impl Launcher {
             }
         }
 
+        let recording = self.view_recording(ui, area);
+        action = recording.or(action);
+        let busy = self.recording.is_some() || self.recorded.is_some();
+        let bottom = area.max.y
+            - if busy {
+                RECORDING_HEIGHT + PADDING
+            } else {
+                0.0
+            };
+
         let note = match (&self.error, &self.game) {
             (Some(error), _) => Some((error.clone(), RED)),
+            (None, _) if self.needs_ffmpeg => {
+                let text = "Recording needs ffmpeg, which is free from ffmpeg.org";
+                Some((text.to_owned(), TEXT))
+            }
             (None, Some(game))
                 if self.saved.look != Look::Stock && !game.profile.unsupported.is_empty() =>
             {
@@ -303,10 +319,81 @@ impl Launcher {
             let max_width = area.size().x - 2.0 * PADDING - 16.0;
             let width = ui.width(&text, style).min(max_width) + 16.0;
             let left = area.min.x + PADDING;
-            let back = Rect::new(left, area.max.y - 36.0, width, 24.0);
-            ui.fill(back, 6.0, PANEL.with_w(0.85));
+            let mut back = Rect::new(left, bottom - 36.0, width, 24.0);
             let y = back.centre().y;
+            let button = "Find ffmpeg.exe";
+            let offers_ffmpeg = self.needs_ffmpeg && self.error.is_none();
+            if offers_ffmpeg {
+                back.max.x += ui.width(button, SMALL) + 16.0;
+            }
+            ui.fill(back, 6.0, PANEL.with_w(0.85));
             ui.text(&text, left + 8.0, y, Align::Left, max_width, style);
+            if offers_ffmpeg && text_button(ui, button, left + width + 8.0, y) {
+                action = Some(Action::Pick(Pick::Ffmpeg));
+            }
+        }
+        action
+    }
+
+    /// How the video being recorded is going, or that it is done.
+    fn view_recording(&self, ui: &mut Ui, area: Rect) -> Option<Action> {
+        let (text, detail, part, buttons) = match (&self.recording, &self.recorded) {
+            (Some(job), _) if job.is_cancelled() => {
+                ("Cancelling…".to_owned(), String::new(), None, vec![])
+            }
+            (Some(job), _) => {
+                let mut detail = format!("{:.0}%", job.part() * 100.0);
+                if let Some(left) = job.time_left() {
+                    let left = format_length(left.as_millis() as u32);
+                    detail = format!("{left} left   {detail}");
+                }
+                (
+                    format!("Recording {}", job.title),
+                    detail,
+                    Some(job.part()),
+                    vec![("Cancel", Action::CancelRecording)],
+                )
+            }
+            (None, Some(path)) => {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                (
+                    format!("Saved {name}"),
+                    String::new(),
+                    None,
+                    vec![
+                        ("Close", Action::DismissRecorded),
+                        ("Show in folder", Action::ShowRecorded),
+                    ],
+                )
+            }
+            (None, None) => return None,
+        };
+        let back = Rect {
+            min: Vec2::new(area.min.x + PADDING, area.max.y - 12.0 - RECORDING_HEIGHT),
+            max: Vec2::new(area.max.x - PADDING, area.max.y - 12.0),
+        };
+        ui.fill(back, 8.0, PANEL.with_w(0.92));
+        ui.outline(back, 8.0, SEGMENT);
+        let y = back.centre().y - if part.is_some() { 4.0 } else { 0.0 };
+        let mut action = None;
+        let mut right = back.max.x - 16.0;
+        for (name, does) in buttons {
+            let x = right - ui.width(name, SMALL);
+            if text_button(ui, name, x, y) {
+                action = Some(does);
+            }
+            right = x - 20.0;
+        }
+        ui.text(&detail, right, y, Align::Right, 160.0, SMALL);
+        right -= ui.width(&detail, SMALL) + 16.0;
+        let left = back.min.x + 14.0;
+        ui.text(&text, left, y, Align::Left, right - left, BODY);
+        if let Some(part) = part {
+            let width = back.size().x - 28.0;
+            let track = Rect::new(left, back.max.y - 11.0, width, 3.0);
+            ui.fill(track, 1.5, SEGMENT);
+            let filled = Rect::new(left, track.min.y, width * part, 3.0);
+            ui.fill(filled, 1.5, TEXT);
         }
         action
     }
@@ -357,7 +444,7 @@ impl Launcher {
             let style = Style::new(7.0, Weight::Regular, colour);
             ui.text("▼", button.max.x - 10.0, y, Align::Right, 12.0, style);
             if response.clicked {
-                self.menu = Some((menu, x));
+                self.menu = Some((menu, Vec2::new(x, y - 20.0)));
             }
             x = button.max.x + 8.0;
         }
@@ -398,8 +485,13 @@ impl Launcher {
     fn view_menu(&mut self, ui: &mut Ui, menu: Menu, corner: Vec2) -> Option<Action> {
         let options = self.saved.dance;
         let choices = match menu {
-            Menu::Style => choices(|style| Options { style, ..options }),
-            Menu::Cursor => choices(|cursor| Options { cursor, ..options }),
+            Menu::Style => choices(options.style, |style| {
+                Action::SetDance(Options { style, ..options })
+            }),
+            Menu::Cursor => choices(options.cursor, |cursor| {
+                Action::SetDance(Options { cursor, ..options })
+            }),
+            Menu::Mode => choices(self.saved.mode, Action::SetMode),
         };
         let height = choices.len() as f32 * MENU_ROW_HEIGHT + 8.0;
         let area = Rect::new(corner.x, corner.y - height, MENU_WIDTH, height);
@@ -410,7 +502,7 @@ impl Launcher {
             let top = area.min.y + 4.0 + i as f32 * MENU_ROW_HEIGHT;
             let row = Rect::new(area.min.x + 4.0, top, MENU_WIDTH - 8.0, MENU_ROW_HEIGHT);
             let response = ui.button(row, row);
-            if choice.options == options {
+            if choice.chosen {
                 ui.fill(row, 6.0, SEGMENT);
             } else if response.hovered || response.pressed {
                 ui.fill(row, 6.0, HOVER);
@@ -425,7 +517,7 @@ impl Launcher {
             let width = row.max.x - left - 82.0;
             ui.text(&choice.help, left + 74.0, y, Align::Left, width, style);
             if response.clicked {
-                action = Some(Action::SetDance(choice.options));
+                action = Some(choice.action);
             }
         }
         if ui.mouse.click.is_some() {
@@ -508,32 +600,54 @@ impl Launcher {
         approach(on, f32::from(self.saved.show_hud), seconds);
         switch(ui, left, y, *on);
 
-        // The one button that stands out.
-        let button = Rect::new(area.max.x - PADDING - 112.0, y - 18.0, 112.0, 36.0);
-        if self.can_play() {
-            let response = ui.button(button, button);
-            if response.clicked {
-                action = Some(Action::Play);
-            }
-            let button = if response.pressed {
-                button.shrink(1.5)
-            } else {
-                button
-            };
-            let colour = if response.hovered { Vec4::ONE } else { TEXT };
-            ui.fill(button, 6.0, colour);
-            let text = if self.play_when_ready {
-                "Loading…"
-            } else {
-                "Play"
-            };
-            let style = Style::new(13.0, Weight::SemiBold, BACKGROUND);
-            ui.text(text, button.centre().x, y, Align::Centre, 100.0, style);
+        // The one button that stands out, with a menu for what it does.
+        let whole = Rect::new(area.max.x - PADDING - 144.0, y - 18.0, 144.0, 36.0);
+        let middle = whole.max.x - 34.0;
+        let main = Rect {
+            max: Vec2::new(middle, whole.max.y),
+            ..whole
+        };
+        let arrow = Rect {
+            min: Vec2::new(middle, whole.min.y),
+            ..whole
+        };
+        let mode = self.saved.mode;
+        let is_recording = mode == Mode::Record && self.recording.is_some();
+        let (text, enabled) = match mode {
+            _ if self.play_when_ready => ("Loading…".to_owned(), true),
+            _ if is_recording => ("Recording…".to_owned(), false),
+            mode => (title(mode), self.can_play()),
+        };
+        let (colour, text_colour) = if enabled {
+            (TEXT, BACKGROUND)
         } else {
-            ui.fill(button, 6.0, SEGMENT);
-            let style = Style::new(13.0, Weight::SemiBold, FAINT);
-            ui.text("Play", button.centre().x, y, Align::Centre, 100.0, style);
+            (SEGMENT, FAINT)
+        };
+        ui.fill(whole, 6.0, colour);
+        for (part, is_main) in [(main, true), (arrow, false)] {
+            if is_main && !enabled {
+                continue;
+            }
+            let response = ui.button(part, part);
+            if response.clicked {
+                if is_main {
+                    action = Some(Action::Play);
+                } else {
+                    let corner = Vec2::new(whole.max.x - MENU_WIDTH, whole.min.y - 6.0);
+                    self.menu = Some((Menu::Mode, corner));
+                }
+            }
+            if response.hovered || response.pressed {
+                let shade = BACKGROUND.with_w(if response.pressed { 0.18 } else { 0.08 });
+                ui.fill(part.shrink(2.0), 5.0, shade);
+            }
         }
+        let line = Rect::new(middle, whole.min.y + 9.0, 1.0, 18.0);
+        ui.fill(line, 0.0, text_colour.with_w(0.25));
+        let style = Style::new(13.0, Weight::SemiBold, text_colour);
+        ui.text(&text, main.centre().x, y, Align::Centre, 100.0, style);
+        let style = Style::new(8.0, Weight::Regular, text_colour);
+        ui.text("▼", arrow.centre().x, y, Align::Centre, 20.0, style);
         action
     }
 }
@@ -542,10 +656,11 @@ impl Launcher {
 struct Choice {
     title: String,
     help: String,
-    options: Options,
+    chosen: bool,
+    action: Action,
 }
 
-fn choices<T: ValueEnum>(choose: impl Fn(T) -> Options) -> Vec<Choice> {
+fn choices<T: ValueEnum + PartialEq>(chosen: T, choose: impl Fn(T) -> Action) -> Vec<Choice> {
     let all = T::value_variants().iter();
     all.map(|option| {
         let value = option.to_possible_value();
@@ -553,7 +668,8 @@ fn choices<T: ValueEnum>(choose: impl Fn(T) -> Options) -> Vec<Choice> {
         Choice {
             title: title(option.clone()),
             help: help.unwrap_or_default(),
-            options: choose(option.clone()),
+            chosen: *option == chosen,
+            action: choose(option.clone()),
         }
     })
     .collect()

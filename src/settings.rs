@@ -2,6 +2,7 @@
 
 use std::ops::RangeInclusive;
 
+use clap::ValueEnum;
 use serde_json::{Value, json};
 
 /// The sizes a map can be drawn at, other than that of the window.
@@ -9,12 +10,14 @@ pub const RESOLUTIONS: [[u32; 2]; 4] = [[1280, 720], [1920, 1080], [2560, 1440],
 pub const FPS_LIMITS: [u32; 6] = [60, 120, 144, 165, 240, 360];
 /// Not all of these work on every GPU.
 pub const SAMPLES: [u32; 4] = [1, 2, 4, 8];
+pub const VIDEO_FPS: [u32; 3] = [30, 60, 120];
 pub const OFFSETS_MS: RangeInclusive<f32> = -250.0..=250.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
     pub graphics: Graphics,
     pub audio: Audio,
+    pub video: Video,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -39,6 +42,57 @@ pub struct Audio {
     pub offset_ms: f32,
 }
 
+/// How to record.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Video {
+    pub resolution: [u32; 2],
+    pub fps: u32,
+    pub quality: Quality,
+    pub encoder: Encoder,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, ValueEnum)]
+pub enum Quality {
+    /// The smallest files
+    Low,
+    /// Hard to tell from the original
+    Medium,
+    /// The largest files
+    #[default]
+    High,
+}
+
+impl Quality {
+    /// As for x264's CRF, where lower is better.
+    pub fn level(self) -> &'static str {
+        match self {
+            Self::Low => "23",
+            Self::Medium => "18",
+            Self::High => "14",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, ValueEnum)]
+pub enum Encoder {
+    /// Works on every computer
+    #[default]
+    Cpu,
+    /// Leaves the CPU free, if the GPU can do it
+    Gpu,
+}
+
+/// What an option is called, both when saved and on the command line.
+pub fn name(option: impl ValueEnum) -> String {
+    let value = option.to_possible_value();
+    value.map_or(String::new(), |value| value.get_name().to_owned())
+}
+
+pub fn named<T: ValueEnum + Default>(json: &Value) -> T {
+    let name = json.as_str().unwrap_or_default();
+    T::from_str(name, true).unwrap_or_default()
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self::from_json(&Value::Null)
@@ -54,10 +108,13 @@ impl Settings {
             let number = json[name].as_f64().map(|number| number as f32);
             number.map_or(default, |number| number.clamp(*range.start(), *range.end()))
         };
-        let height = integer("resolution");
+        let resolution = |name: &str| {
+            let height = integer(name);
+            RESOLUTIONS.into_iter().find(|&[_, h]| Some(h) == height)
+        };
         Self {
             graphics: Graphics {
-                resolution: RESOLUTIONS.into_iter().find(|&[_, h]| Some(h) == height),
+                resolution: resolution("resolution"),
                 fullscreen: flag("fullscreen", false),
                 vsync: flag("vsync", true),
                 fps_limit: integer("fps_limit").filter(|&limit| limit >= 10),
@@ -70,11 +127,23 @@ impl Settings {
                 volume: number("volume", 0.0..=1.0, 1.0),
                 offset_ms: number("offset_ms", OFFSETS_MS, 0.0),
             },
+            video: Video {
+                resolution: resolution("video_resolution").unwrap_or([1920, 1080]),
+                fps: integer("video_fps")
+                    .filter(|fps| VIDEO_FPS.contains(fps))
+                    .unwrap_or(60),
+                quality: named(&json["video_quality"]),
+                encoder: named(&json["video_encoder"]),
+            },
         }
     }
 
     pub fn to_json(self) -> Value {
-        let Self { graphics, audio } = self;
+        let Self {
+            graphics,
+            audio,
+            video,
+        } = self;
         json!({
             "resolution": graphics.resolution.map(|[_, height]| height),
             "fullscreen": graphics.fullscreen,
@@ -84,6 +153,10 @@ impl Settings {
             "show_fps": graphics.show_fps,
             "volume": audio.volume,
             "offset_ms": audio.offset_ms,
+            "video_resolution": video.resolution[1],
+            "video_fps": video.fps,
+            "video_quality": name(video.quality),
+            "video_encoder": name(video.encoder),
         })
     }
 }
@@ -106,6 +179,12 @@ mod tests {
             audio: Audio {
                 volume: 0.5,
                 offset_ms: -35.0,
+            },
+            video: Video {
+                resolution: [3840, 2160],
+                fps: 120,
+                quality: Quality::Low,
+                encoder: Encoder::Gpu,
             },
         };
         assert_eq!(Settings::from_json(&settings.to_json()), settings);

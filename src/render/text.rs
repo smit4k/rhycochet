@@ -36,7 +36,7 @@ struct Font {
     key: CacheKey,
 }
 
-pub type FontData = Box<dyn AsRef<[u8]>>;
+pub type FontData = Box<dyn AsRef<[u8]> + Send>;
 
 impl Font {
     fn new(data: FontData) -> Result<Self> {

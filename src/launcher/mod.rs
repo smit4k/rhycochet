@@ -1,0 +1,520 @@
+//! The window for choosing what to play. The selected map is shown playing,
+//! without sound, in the look that has been chosen.
+
+mod saved;
+mod view;
+
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Sender, channel};
+use std::time::Instant;
+
+use anyhow::{Context, Result};
+use glam::Vec2;
+use winit::event_loop::EventLoopProxy;
+use winit::keyboard::{Key, NamedKey};
+use winit::window::Window;
+
+use crate::app::{Display, Scene};
+use crate::audio::Song;
+use crate::dance::Options;
+use crate::game::{Game, GameFiles, Profile};
+use crate::library::{self, Entry};
+use crate::map::Map;
+use crate::render::Stage;
+use crate::render::renderer::Renderer;
+use crate::ui::Ui;
+use saved::Saved;
+
+/// Something that was being done in the background is finished.
+pub enum Message {
+    Decoded(PathBuf, Box<Result<Song>>),
+    Picked(Pick, PathBuf),
+}
+
+/// What a file is being picked for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Pick {
+    Map,
+    Settings,
+    Game,
+}
+
+/// Where the game settings to use come from.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Look {
+    /// The game's defaults.
+    #[default]
+    Stock,
+    /// What is selected in the game.
+    Current,
+    File(PathBuf),
+}
+
+impl Look {
+    fn profile(&self) -> Result<Profile> {
+        match self {
+            Self::Stock => Ok(Profile::default()),
+            Self::Current => Profile::current(),
+            Self::File(path) => Profile::load(path),
+        }
+    }
+}
+
+/// What the user did in a frame.
+#[derive(Clone, Debug, PartialEq)]
+enum Action {
+    Select(PathBuf),
+    Pick(Pick),
+    SetLook(Look),
+    ToggleHud,
+    SetDance(Options),
+    Play,
+}
+
+/// A list of choices, one of which can be open.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Menu {
+    Style,
+    Cursor,
+}
+
+/// The map being shown.
+struct Selected {
+    entry: Entry,
+    map: Map,
+    /// `None` until it has been decoded.
+    song: Option<Song>,
+    since: Instant,
+}
+
+pub struct Launcher {
+    saved: Saved,
+    /// Maps in the game's library.
+    library: Vec<Entry>,
+    query: String,
+    /// The maps that match what is being searched for.
+    found: Vec<Entry>,
+    selected: Option<Selected>,
+    /// `None` if the game couldn't be found.
+    game: Option<Game>,
+    renderer: Option<Renderer>,
+    stage: Option<Stage>,
+    preview: Option<wgpu::Texture>,
+    error: Option<String>,
+    /// Play was pressed before the song was ready.
+    play_when_ready: bool,
+    /// Whether a file is being dragged over the window.
+    pub dragging_file: bool,
+    animation: view::Animation,
+    /// What is open, and where its left is.
+    menu: Option<(Menu, f32)>,
+    /// Whether something changed that hasn't been saved, as it could still be
+    /// being dragged.
+    unsaved: bool,
+    decoder: Sender<(PathBuf, Option<Vec<u8>>)>,
+    proxy: EventLoopProxy<Message>,
+}
+
+impl Launcher {
+    pub fn new(display: &Display, proxy: EventLoopProxy<Message>, map: Option<PathBuf>) -> Self {
+        let saved = Saved::load();
+        let mut launcher = Self {
+            library: library::game_maps(),
+            query: String::new(),
+            found: Vec::new(),
+            selected: None,
+            game: None,
+            renderer: None,
+            stage: None,
+            preview: None,
+            error: None,
+            play_when_ready: false,
+            dragging_file: false,
+            animation: view::Animation::new(&saved),
+            menu: None,
+            unsaved: false,
+            decoder: start_decoder(proxy.clone()),
+            proxy,
+            saved,
+        };
+        if let Err(error) = launcher.load_game(display) {
+            launcher.show_error(&error);
+        }
+        let map = map.map(|path| std::path::absolute(&path).unwrap_or(path));
+        let last = launcher
+            .saved
+            .selected
+            .clone()
+            .filter(|path| path.is_file());
+        let first = launcher.entries().next().map(|entry| entry.path.clone());
+        match (map, last.or(first)) {
+            (Some(path), _) => launcher.open(&path),
+            (None, Some(path)) => launcher.try_select(&path),
+            (None, None) => {}
+        }
+        launcher.search();
+        launcher
+    }
+
+    /// Every map there is, with those that were opened from files first.
+    fn entries(&self) -> impl Iterator<Item = &Entry> {
+        self.saved.opened.iter().chain(&self.library)
+    }
+
+    /// Has to be called when the maps or what is being searched for changes.
+    fn search(&mut self) {
+        let query = self.query.to_lowercase();
+        let words: Vec<_> = query.split_whitespace().collect();
+        let found = self.entries().filter(|entry| entry.matches(&words));
+        self.found = found.cloned().collect();
+        self.animation.show_selected = true;
+    }
+
+    fn show_error(&mut self, error: &anyhow::Error) {
+        self.error = Some(format!("{error:#}"));
+    }
+
+    fn load_game(&mut self, display: &Display) -> Result<()> {
+        let files = match &self.saved.game {
+            Some(path) => GameFiles::open(path).or_else(|_| GameFiles::find()),
+            None => GameFiles::find(),
+        }?;
+        let profile = self.saved.look.profile().unwrap_or_else(|error| {
+            // A look that has gone missing shouldn't stop everything else.
+            self.show_error(&error);
+            self.saved.look = Look::Stock;
+            Profile::default()
+        });
+        let game = Game { files, profile };
+        self.renderer = Some(display.renderer(&game)?);
+        self.game = Some(game);
+        self.update_stage()
+    }
+
+    fn set_look(&mut self, look: Look, display: &Display) -> Result<()> {
+        let profile = look.profile()?;
+        if let Some(game) = &mut self.game {
+            let previous = std::mem::replace(&mut game.profile, profile);
+            // The files it uses could be missing.
+            let renderer = game.note_colours().and_then(|_| display.renderer(game));
+            match renderer {
+                Ok(renderer) => self.renderer = Some(renderer),
+                Err(error) => {
+                    game.profile = previous;
+                    return Err(error);
+                }
+            }
+        }
+        self.saved.look = look;
+        self.saved.save();
+        self.update_stage()
+    }
+
+    /// Has to be called when the map, look or song changes.
+    fn update_stage(&mut self) -> Result<()> {
+        self.stage = match (&self.selected, &self.game) {
+            (Some(selected), Some(game)) => {
+                let map = &selected.map;
+                let song_ms = selected.song.as_ref().map_or(0.0, Song::duration_ms);
+                let mut stage = Stage::new(
+                    map.notes.clone(),
+                    map.title.clone(),
+                    song_ms,
+                    game.profile.clone(),
+                    game.note_colours()?,
+                    self.saved.dance,
+                );
+                stage.show_hud = self.saved.show_hud;
+                Some(stage)
+            }
+            _ => None,
+        };
+        Ok(())
+    }
+
+    /// Selects a map that is in the list.
+    fn select(&mut self, path: &Path) -> Result<()> {
+        let mut map = Map::load(path)?;
+        let listed = self.entries().find(|entry| entry.path == path);
+        let entry = listed
+            .cloned()
+            .unwrap_or_else(|| Entry::from_map(path, &map));
+        let audio = map.audio.take();
+        // It only stops when we do, so this can't fail.
+        let _ = self.decoder.send((path.to_owned(), audio));
+        self.selected = Some(Selected {
+            entry,
+            map,
+            song: None,
+            since: Instant::now(),
+        });
+        self.play_when_ready = false;
+        self.error = None;
+        self.saved.selected = Some(path.to_owned());
+        self.saved.save();
+        self.update_stage()
+    }
+
+    fn try_select(&mut self, path: &Path) {
+        if let Err(error) = self.select(path) {
+            self.show_error(&error);
+        }
+    }
+
+    /// Opens a file from anywhere, whether a map or settings.
+    fn open(&mut self, path: &Path) {
+        let result = self.select(path);
+        match (result, &self.selected) {
+            (Ok(()), Some(selected)) => {
+                let entry = selected.entry.clone();
+                if !self.library.iter().any(|other| other.path == path) {
+                    self.saved.add_opened(entry);
+                    self.saved.save();
+                }
+                self.query.clear();
+                self.search();
+            }
+            (Err(error), _) => self.show_error(&error),
+            _ => {}
+        }
+    }
+
+    pub fn dropped(&mut self, path: &Path, display: &Display) {
+        self.dragging_file = false;
+        let pick = if path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+        {
+            Pick::Settings
+        } else {
+            Pick::Map
+        };
+        self.message(Message::Picked(pick, path.to_owned()), display);
+    }
+
+    pub fn message(&mut self, message: Message, display: &Display) {
+        let result = match message {
+            Message::Decoded(path, song) => match (&mut self.selected, *song) {
+                (Some(selected), Ok(song)) if selected.entry.path == path => {
+                    selected.song = Some(song);
+                    self.update_stage()
+                }
+                (Some(selected), Err(error)) if selected.entry.path == path => {
+                    self.play_when_ready = false;
+                    Err(error)
+                }
+                // Another map has been selected since.
+                _ => Ok(()),
+            },
+            Message::Picked(Pick::Map, path) => {
+                self.open(&path);
+                Ok(())
+            }
+            Message::Picked(Pick::Settings, path) => {
+                self.error = None;
+                self.set_look(Look::File(path), display)
+            }
+            Message::Picked(Pick::Game, path) => {
+                self.error = None;
+                let previous = self.saved.game.replace(path);
+                let result = self.load_game(display);
+                if result.is_err() {
+                    self.saved.game = previous;
+                }
+                self.saved.save();
+                result
+            }
+        };
+        if let Err(error) = result {
+            self.show_error(&error);
+        }
+    }
+
+    pub fn key(&mut self, key: &Key, text: Option<&str>) {
+        match key {
+            Key::Named(NamedKey::ArrowDown) => self.select_nearby(1),
+            Key::Named(NamedKey::ArrowUp) => self.select_nearby(-1),
+            Key::Named(NamedKey::Enter) => self.play_when_ready = self.can_play(),
+            Key::Named(NamedKey::Escape) if self.menu.is_some() => self.menu = None,
+            Key::Named(NamedKey::Escape) => {
+                self.query.clear();
+                self.search();
+            }
+            Key::Named(NamedKey::Backspace) => {
+                self.query.pop();
+                self.search();
+            }
+            _ => {
+                let typed = text.unwrap_or_default().chars();
+                self.query.extend(typed.filter(|c| !c.is_control()));
+                // Spaces before anything else don't do anything.
+                if self.query.trim().is_empty() {
+                    self.query.clear();
+                }
+                self.search();
+            }
+        }
+    }
+
+    fn select_nearby(&mut self, step: isize) {
+        let found = &self.found;
+        let current = self.selected.as_ref().and_then(|selected| {
+            found
+                .iter()
+                .position(|entry| entry.path == selected.entry.path)
+        });
+        let next = match current {
+            Some(i) => i.saturating_add_signed(step).min(found.len().max(1) - 1),
+            None => 0,
+        };
+        if current != Some(next)
+            && let Some(entry) = found.get(next)
+        {
+            let path = entry.path.clone();
+            self.try_select(&path);
+        }
+        self.animation.show_selected = true;
+    }
+
+    fn can_play(&self) -> bool {
+        self.stage.is_some() && self.renderer.is_some()
+    }
+
+    /// Draws a frame. Returns whether to start playing.
+    pub fn frame(
+        &mut self,
+        ui: &mut Ui,
+        display: &Display,
+        target: &wgpu::Texture,
+        size: Vec2,
+    ) -> bool {
+        let (action, preview_size) = self.view(ui, size);
+        self.draw_preview(display, preview_size);
+        let preview = self.stage.as_ref().and(self.preview.as_ref());
+        ui.draw(&display.device, &display.queue, target, preview);
+
+        let result = match action {
+            Some(Action::Select(path)) => self.select(&path),
+            Some(Action::Pick(pick)) => {
+                pick_file(pick, &display.window, self.proxy.clone());
+                Ok(())
+            }
+            Some(Action::SetLook(look)) => {
+                self.error = None;
+                self.set_look(look, display)
+            }
+            Some(Action::ToggleHud) => {
+                self.saved.show_hud = !self.saved.show_hud;
+                self.saved.save();
+                self.update_stage()
+            }
+            Some(Action::SetDance(options)) => {
+                self.saved.dance = options;
+                self.unsaved = true;
+                if let Some(stage) = &mut self.stage {
+                    stage.set_options(options);
+                }
+                Ok(())
+            }
+            Some(Action::Play) => {
+                self.play_when_ready = self.can_play();
+                Ok(())
+            }
+            None => Ok(()),
+        };
+        if let Err(error) = result {
+            self.show_error(&error);
+        }
+        if self.unsaved && ui.mouse.pressed_at.is_none() {
+            self.unsaved = false;
+            self.saved.save();
+        }
+        let ready = self.selected.as_ref().is_some_and(|s| s.song.is_some());
+        self.play_when_ready && ready && self.can_play()
+    }
+
+    fn draw_preview(&mut self, display: &Display, [width, height]: [u32; 2]) {
+        let (Some(renderer), Some(stage), Some(selected)) =
+            (&mut self.renderer, &self.stage, &self.selected)
+        else {
+            return;
+        };
+        let texture = match self.preview.take() {
+            Some(texture) if (texture.width(), texture.height()) == (width, height) => texture,
+            _ => display.picture(width, height),
+        };
+        let texture = self.preview.insert(texture);
+
+        // It repeats, leaving out any silence at the start.
+        let first_note = selected.map.notes.first().map_or(0, |note| note.time_ms);
+        let start_ms = f64::from(first_note) - 1000.0;
+        let elapsed_ms = selected.since.elapsed().as_secs_f64() * 1000.0;
+        let time_ms = start_ms + elapsed_ms % (stage.length_ms() - start_ms).max(1.0);
+        let (device, queue) = (&display.device, &display.queue);
+        renderer.draw(device, queue, texture, stage, time_ms);
+    }
+
+    /// Hands over what is needed to play the selected map. It has to be given
+    /// back with [`Self::finished`].
+    pub fn start(&mut self) -> Result<(Scene, Song, String)> {
+        self.play_when_ready = false;
+        let selected = self.selected.as_ref().context("no map is selected")?;
+        let song = selected.song.clone().context("the song isn't ready")?;
+        let scene = Scene {
+            stage: self.stage.take().context("there is nothing to show")?,
+            renderer: self.renderer.take().context("there is nothing to show")?,
+        };
+        Ok((scene, song, selected.map.title.clone()))
+    }
+
+    pub fn finished(&mut self, scene: Scene, result: Result<()>) {
+        self.stage = Some(scene.stage);
+        self.renderer = Some(scene.renderer);
+        if let Some(selected) = &mut self.selected {
+            selected.since = Instant::now();
+        }
+        self.animation.skip();
+        if let Err(error) = result {
+            self.show_error(&error);
+        }
+    }
+}
+
+/// Decodes songs on another thread, as it can take a while. Only the newest
+/// one matters, so any others that are waiting are skipped.
+fn start_decoder(proxy: EventLoopProxy<Message>) -> Sender<(PathBuf, Option<Vec<u8>>)> {
+    let (sender, receiver) = channel();
+    std::thread::spawn(move || {
+        while let Ok(first) = receiver.recv() {
+            let (path, audio) = receiver.try_iter().last().unwrap_or(first);
+            let message = Message::Decoded(path, Box::new(Song::decode(audio)));
+            if proxy.send_event(message).is_err() {
+                break; // the window is closed
+            }
+        }
+    });
+    sender
+}
+
+/// Asks the user for a file. This is on another thread as the preview should
+/// keep moving in the meantime.
+fn pick_file(pick: Pick, window: &Window, proxy: EventLoopProxy<Message>) {
+    let dialog = rfd::FileDialog::new().set_parent(window);
+    let dialog = match pick {
+        Pick::Map => dialog
+            .set_title("Open a map")
+            .add_filter("Rhythia maps", &["sspm", "rhc"]),
+        Pick::Settings => dialog
+            .set_title("Open Rhythia settings")
+            .add_filter("Rhythia settings", &["json"]),
+        Pick::Game => dialog
+            .set_title("Where is rhythia.exe?")
+            .add_filter("Rhythia", &["exe"]),
+    };
+    std::thread::spawn(move || {
+        if let Some(path) = dialog.pick_file() {
+            // If this fails then the window is closed.
+            let _ = proxy.send_event(Message::Picked(pick, path));
+        }
+    });
+}

@@ -1,0 +1,46 @@
+// Colours are sRGB throughout, and blended as such, as in the game.
+
+@group(0) @binding(0) var<uniform> projection: mat4x4<f32>;
+@group(1) @binding(0) var image: texture_2d<f32>;
+@group(1) @binding(1) var image_sampler: sampler;
+
+struct Vertex {
+    @location(0) position: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) colour: vec4<f32>,
+    // For rounded rectangles, their size and corner radius.
+    @location(3) rounding: vec3<f32>,
+}
+
+struct Fragment {
+    @builtin(position) clip_position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) colour: vec4<f32>,
+    @location(2) @interpolate(flat) rounding: vec3<f32>,
+}
+
+@vertex
+fn vertex(in: Vertex) -> Fragment {
+    var out: Fragment;
+    out.clip_position = projection * vec4(in.position, 1.0);
+    out.uv = in.uv;
+    out.colour = in.colour;
+    out.rounding = in.rounding;
+    return out;
+}
+
+@fragment
+fn textured(in: Fragment) -> @location(0) vec4<f32> {
+    return textureSample(image, image_sampler, in.uv) * in.colour;
+}
+
+@fragment
+fn plain(in: Fragment) -> @location(0) vec4<f32> {
+    let size = in.rounding.xy;
+    let radius = in.rounding.z;
+    let past_corner = max(abs(in.uv - 0.5) * size - size / 2.0 + radius, vec2(0.0));
+    let distance = length(past_corner) - radius;
+    let softness = max(fwidth(distance), 1e-6);
+    let coverage = 1.0 - smoothstep(0.0, softness, distance);
+    return vec4(in.colour.rgb, in.colour.a * coverage);
+}

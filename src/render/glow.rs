@@ -1,0 +1,324 @@
+//! The glowing cursor and its trail.
+//!
+//! Based on danser-go's cursor and its default settings, copyright (c)
+//! 2018-2026 Sebastian Krajewski, licensed under GPL-3.0:
+//! https://github.com/Wieku/danser-go
+
+use glam::{FloatExt, Vec2, Vec3};
+use image::{Rgba, RgbaImage};
+
+use crate::dance::{Cursor, Mover, Options, PIXELS_PER_CELL};
+
+/// How often the cursor's path is recorded.
+const STEP_MS: f64 = 1.0;
+/// How quickly the trail catches up with the cursor.
+const CATCH_UP_MS: f32 = 360.0;
+/// In pixels, as are all distances here except for positions.
+const MAX_LENGTH: f32 = 2000.0;
+/// Between each of the dots that make up the trail.
+const SPACING: f64 = 1.0;
+/// Of the end of the trail, compared to the start.
+const END_SIZE: f32 = 0.4;
+
+/// The playfield is smaller on the screen than osu!'s is, which would make
+/// the cursor smaller too.
+const SIZE_SCALE: f32 = 1.24;
+
+/// In degrees per second.
+const HUE_SPEED: f64 = 8.0;
+/// In degrees per pixel or millisecond.
+const RAINBOW_SPEED: f64 = 0.18;
+const GRADIENT: f32 = 180.0;
+/// How different the colour of the outside of the trail is.
+const GLOW_HUE: f32 = -36.0;
+
+/// One of the layers of the trail.
+struct Layer {
+    /// Compared to the size of the cursor.
+    size: f32,
+    hue: f32,
+    /// How much of the trail it covers.
+    length: f32,
+}
+
+const LAYERS: [Layer; 2] = [
+    Layer {
+        size: 16.0 / 18.0,
+        hue: GLOW_HUE,
+        length: 1.0,
+    },
+    Layer {
+        size: 12.0 / 18.0,
+        hue: 0.0,
+        length: 0.9,
+    },
+];
+
+/// Where the cursor has been, so that its trail can be drawn at any time.
+pub struct Glow {
+    pub options: Options,
+    start_ms: f64,
+    steps: Vec<Step>,
+}
+
+struct Step {
+    position: Vec2,
+    /// How far the cursor has moved in total.
+    distance: f64,
+    /// How long the trail is.
+    trail: f32,
+}
+
+pub struct Dot {
+    pub position: Vec2,
+    pub radius: f32,
+    pub colour: Vec3,
+    pub opacity: f32,
+}
+
+impl Glow {
+    pub fn new(options: Options, mover: &dyn Mover, start_ms: f64, end_ms: f64) -> Self {
+        let count = ((end_ms - start_ms).max(0.0) / STEP_MS).ceil() as usize + 1;
+        let mut steps: Vec<Step> = Vec::with_capacity(count);
+        for i in 0..count {
+            let position = mover.position(start_ms + i as f64 * STEP_MS);
+            let (distance, trail) = match steps.last() {
+                Some(last) => {
+                    let moved = position.distance(last.position) * PIXELS_PER_CELL;
+                    // The longer the trail is, the faster it shortens.
+                    let shortened = (last.trail + 3.0) * STEP_MS as f32 / CATCH_UP_MS;
+                    let trail = last.trail + moved - shortened / options.length;
+                    (last.distance + f64::from(moved), trail)
+                }
+                None => (0.0, 0.0),
+            };
+            steps.push(Step {
+                position,
+                distance,
+                trail: trail.clamp(0.0, MAX_LENGTH),
+            });
+        }
+        Self {
+            options,
+            start_ms,
+            steps,
+        }
+    }
+
+    /// The colour of the cursor itself.
+    pub fn colour(&self, time_ms: f64) -> Vec3 {
+        let now = self.now(time_ms);
+        colour(self.hue(time_ms, time_ms, now.distance, 1.0))
+    }
+
+    pub fn radius(&self) -> f32 {
+        self.options.size * SIZE_SCALE / PIXELS_PER_CELL
+    }
+
+    /// What the trail is made of, from back to front.
+    pub fn dots(&self, time_ms: f64) -> Vec<Dot> {
+        let now = self.now(time_ms);
+        if f64::from(now.trail) < SPACING {
+            return Vec::new();
+        }
+        let oldest = now.distance - f64::from(now.trail);
+        // Dots stay where they are, rather than following the cursor.
+        let first = (oldest / SPACING).ceil() as i64;
+        let last = (now.distance / SPACING).floor() as i64;
+        let mut next = self.steps.partition_point(|s| s.distance <= oldest).max(1);
+
+        let mut places = Vec::new();
+        for i in first..=last {
+            let distance = i as f64 * SPACING;
+            while next < self.steps.len() - 1 && self.steps[next].distance < distance {
+                next += 1;
+            }
+            let Some([before, after]) = self.steps.get(next - 1..=next) else {
+                break;
+            };
+            let between = after.distance - before.distance;
+            let part = if between > 0.0 {
+                ((distance - before.distance) / between).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let then_ms = self.start_ms + ((next - 1) as f64 + part) * STEP_MS;
+            // From 0 for the end of the trail to 1 for the start.
+            let along = ((distance - oldest) / f64::from(now.trail.max(1.0))) as f32;
+            places.push((
+                before.position.lerp(after.position, part as f32),
+                self.hue(time_ms, then_ms, distance, along),
+                along,
+            ));
+        }
+
+        let layers = LAYERS.iter().flat_map(|layer| {
+            let end = 1.0 - layer.length;
+            places.iter().map(move |&(position, hue, along)| Dot {
+                position,
+                radius: self.radius()
+                    * layer.size
+                    * END_SIZE.lerp(1.0, smoothstep(end, 1.0, along)),
+                colour: colour(hue + layer.hue),
+                opacity: smoothstep(end, 1.0 - layer.length * 2.0 / 3.0, along),
+            })
+        });
+        layers.collect()
+    }
+
+    /// In between the recorded steps.
+    fn now(&self, time_ms: f64) -> Step {
+        let steps = (time_ms - self.start_ms) / STEP_MS;
+        let steps = steps.clamp(0.0, (self.steps.len() - 1) as f64);
+        let before = &self.steps[steps as usize];
+        let after = &self.steps[(steps as usize + 1).min(self.steps.len() - 1)];
+        let part = steps.fract();
+        Step {
+            position: before.position.lerp(after.position, part as f32),
+            distance: before.distance.lerp(after.distance, part),
+            trail: before.trail.lerp(after.trail, part as f32),
+        }
+    }
+
+    /// The hue, in degrees, of where the cursor was `then_ms`.
+    fn hue(&self, time_ms: f64, then_ms: f64, distance: f64, along: f32) -> f32 {
+        let base = time_ms.max(0.0) / 1000.0 * HUE_SPEED;
+        let hue = base
+            + match self.options.cursor {
+                Cursor::Solid | Cursor::Rhythia => 0.0,
+                Cursor::Rainbow => distance * RAINBOW_SPEED,
+                Cursor::Cycle => then_ms * RAINBOW_SPEED,
+                Cursor::Gradient => f64::from(GRADIENT * (1.0 - along)),
+            };
+        hue.rem_euclid(360.0) as f32
+    }
+}
+
+/// The brightest colour of a hue, which is in degrees.
+fn colour(hue: f32) -> Vec3 {
+    let hue = hue / 60.0;
+    let channel =
+        |offset: f32| (((hue + offset).rem_euclid(6.0) - 3.0).abs() - 1.0).clamp(0.0, 1.0);
+    Vec3::new(channel(0.0), channel(4.0), channel(2.0))
+}
+
+fn smoothstep(from: f32, to: f32, x: f32) -> f32 {
+    let t = ((x - from) / (to - from)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+// Images are drawn here to have the same shapes as the original's, which aren't
+// under its licence.
+
+pub fn trail_image() -> RgbaImage {
+    round_image(|radius| 0.9 * (1.0 - (radius / 0.88).powf(1.8)))
+}
+
+/// The coloured part of the cursor, which glows.
+pub fn cursor_image() -> RgbaImage {
+    round_image(|radius| {
+        let glow = 2.44 * (1.0 - radius) * (1.0 - radius);
+        glow.lerp(1.0, 1.0 - smoothstep(0.46, 0.52, radius))
+    })
+}
+
+/// The white middle of the cursor.
+pub fn cursor_top_image() -> RgbaImage {
+    round_image(|radius| 1.0 - smoothstep(0.35, 0.53, radius))
+}
+
+/// `opacity` depends on the distance from the middle, which is up to 1 at the
+/// edges.
+fn round_image(opacity: impl Fn(f32) -> f32) -> RgbaImage {
+    const SIZE: u32 = 128;
+    RgbaImage::from_fn(SIZE, SIZE, |x, y| {
+        let position = (Vec2::new(x as f32, y as f32) + 0.5) / SIZE as f32 * 2.0 - 1.0;
+        let radius = position.length();
+        let opacity = if radius < 1.0 { opacity(radius) } else { 0.0 };
+        Rgba([
+            255,
+            255,
+            255,
+            (opacity.clamp(0.0, 1.0) * 255.0).round() as u8,
+        ])
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Moves right by 1 every 100 ms, then stops.
+    struct Moving;
+
+    impl Mover for Moving {
+        fn position(&self, time_ms: f64) -> Vec2 {
+            Vec2::new(time_ms.min(5000.0) as f32 / 100.0, 0.0)
+        }
+    }
+
+    fn glow(cursor: Cursor) -> Glow {
+        let options = Options {
+            cursor,
+            ..Options::default()
+        };
+        Glow::new(options, &Moving, 0.0, 10_000.0)
+    }
+
+    #[test]
+    fn trail_follows_the_cursor_and_then_catches_up() {
+        let glow = glow(Cursor::Solid);
+        let dots = glow.dots(4000.0);
+        // It settles on how far the cursor moves in the time to catch up.
+        let expected = 1.28 * CATCH_UP_MS * 2.0;
+        assert!(
+            (dots.len() as f32 - expected).abs() < 10.0,
+            "{}",
+            dots.len()
+        );
+
+        // Both layers go from the end to the cursor, growing and getting less
+        // transparent.
+        for layer in dots.chunks(dots.len() / 2) {
+            let (first, last) = (&layer[0], &layer[layer.len() - 1]);
+            assert!((last.position.x - 40.0).abs() < 0.02);
+            assert!((first.position.x - 36.4).abs() < 0.05);
+            assert!(first.opacity < 0.01 && last.opacity == 1.0);
+            assert!(first.radius < last.radius);
+        }
+        assert!(glow.dots(5500.0).len() < dots.len() / 2);
+        assert!(glow.dots(9000.0).is_empty());
+        assert!(glow.dots(-100.0).is_empty() && glow.dots(1e6).is_empty());
+    }
+
+    #[test]
+    fn colours() {
+        assert_eq!(colour(0.0), Vec3::X);
+        assert_eq!(colour(120.0), Vec3::Y);
+        assert_eq!(colour(-120.0), Vec3::Z);
+        assert_eq!(colour(60.0), Vec3::new(1.0, 1.0, 0.0));
+
+        let hues = |cursor| {
+            let mut colours: Vec<_> = glow(cursor).dots(4000.0).iter().map(|d| d.colour).collect();
+            colours.truncate(colours.len() / 2);
+            colours.dedup();
+            colours.len()
+        };
+        assert_eq!(hues(Cursor::Solid), 1);
+        for cursor in [Cursor::Rainbow, Cursor::Cycle, Cursor::Gradient] {
+            assert!(hues(cursor) > 100);
+        }
+    }
+
+    #[test]
+    fn rainbow_stays_where_it_was_left() {
+        let glow = glow(Cursor::Rainbow);
+        let at = |time_ms: f64| {
+            let dots = glow.dots(time_ms);
+            let dot = dots.iter().find(|d| (d.position.x - 38.0).abs() < 0.004);
+            dot.unwrap().colour
+        };
+        // Other than changing slowly with everything else.
+        assert!(at(3900.0).abs_diff_eq(at(3910.0), 0.01));
+    }
+}

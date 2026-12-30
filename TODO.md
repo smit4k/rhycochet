@@ -2,9 +2,9 @@
 
 - [x] Smooth cursor dance, with a trail and chroma colours
 - [x] Rainbow gradient cursor
-- [ ] Speed and pitch settings
-- [ ] Start and end times
-- [ ] Mods
+- [x] Speed and pitch settings
+- [x] Start and end times
+- [x] Mods
 - [ ] Mirror and tag cursors
 - [ ] Watch a replay
 - [ ] Watch knockout

@@ -3,13 +3,16 @@
 use std::fs::File;
 use std::io::{BufWriter, Cursor, Write};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use kira::sound::PlaybackState;
 use kira::sound::static_sound::{StaticSoundData, StaticSoundHandle};
 use kira::{AudioManager, AudioManagerSettings, Decibels, Frame};
+use signalsmith_stretch_rust::Stretcher;
 
+use crate::changes::Changes;
 use crate::settings::Audio;
 
 /// Time between playback starting and the song starting, the same as in
@@ -22,6 +25,11 @@ pub const LEAD_IN: Duration = Duration::from_millis(1500);
 /// by recording the output on Windows with its default buffer size. Wireless
 /// headphones add a delay of their own, which this doesn't include.
 const OUTPUT_LATENCY_MS: f64 = 28.0;
+
+/// How long the song takes to fade in and out if it doesn't start or end where
+/// it normally does.
+const FADE_IN_MS: f64 = 10.0;
+const FADE_OUT_MS: f64 = 500.0;
 
 /// A song that is decoded and ready to play. Copies share the same samples.
 #[derive(Clone)]
@@ -41,6 +49,63 @@ impl Song {
         self.0
             .as_ref()
             .map_or(0.0, |sound| sound.duration().as_secs_f64() * 1000.0)
+    }
+
+    /// The part of the song that is played, at its speed and pitch. Unless they
+    /// are the same as each other, this takes a while.
+    pub fn changed(&self, changes: &Changes) -> Self {
+        let changed = self.changed_while(changes, || true);
+        changed.unwrap_or_else(|| self.clone())
+    }
+
+    /// The same, but gives up once it isn't wanted any more.
+    pub fn changed_while(&self, changes: &Changes, wanted: impl Fn() -> bool) -> Option<Self> {
+        let Some(sound) = &self.0 else {
+            return Some(self.clone());
+        };
+        if changes.of_song() == Changes::default() {
+            return Some(self.clone());
+        }
+        let rate = f64::from(sound.sample_rate);
+        let index = |ms: u32| {
+            let index = (f64::from(ms) / 1000.0 * rate).round() as usize;
+            index.min(sound.frames.len())
+        };
+        let start = index(changes.start_ms);
+        let end = changes.end_ms.map_or(sound.frames.len(), index).max(start);
+        let part = &sound.frames[start..end];
+
+        // Playing it faster also makes it higher, so only the difference is
+        // left to be made up for.
+        let pitch = f64::from(changes.pitch);
+        let tempo = f64::from(changes.speed) / pitch;
+        let mut frames = if (tempo - 1.0).abs() < 1e-4 {
+            part.to_vec()
+        } else {
+            stretch(part, sound.sample_rate, tempo, wanted)?
+        };
+        let sample_rate = (rate * pitch).round() as u32;
+        let fade = |ms: f64| (ms / 1000.0 * f64::from(sample_rate)).max(1.0);
+        if start > 0 {
+            for (i, frame) in frames
+                .iter_mut()
+                .enumerate()
+                .take(fade(FADE_IN_MS) as usize)
+            {
+                *frame *= (i as f64 / fade(FADE_IN_MS)) as f32;
+            }
+        }
+        if end < sound.frames.len() {
+            let last = frames.iter_mut().rev().enumerate();
+            for (i, frame) in last.take(fade(FADE_OUT_MS) as usize) {
+                *frame *= (i as f64 / fade(FADE_OUT_MS)) as f32;
+            }
+        }
+        Some(Self(Some(StaticSoundData {
+            sample_rate,
+            frames: Arc::from(frames),
+            ..sound.clone()
+        })))
     }
 
     /// Saves the sound of a video as pairs of 32-bit floats, starting with the
@@ -81,6 +146,59 @@ impl Song {
             last_update: Instant::now(),
             offset_ms: settings.offset_ms.into(),
         })
+    }
+}
+
+/// Makes a sound shorter by `tempo`, without changing its pitch.
+fn stretch(
+    frames: &[Frame],
+    sample_rate: u32,
+    tempo: f64,
+    wanted: impl Fn() -> bool,
+) -> Option<Vec<Frame>> {
+    const BLOCK: usize = 4096;
+    let mut stretcher = Stretcher::from_default_preset(2, sample_rate);
+    // What comes out is behind what goes in, so it is given a head start and
+    // the first of the output is from before the sound.
+    let (ahead, behind) = (stretcher.input_latency(), stretcher.output_latency());
+    let samples = |from: usize, to: usize| -> [Vec<f32>; 2] {
+        let frame = |i| frames.get(i).copied().unwrap_or(Frame::ZERO);
+        [
+            (from..to).map(|i| frame(i).left).collect(),
+            (from..to).map(|i| frame(i).right).collect(),
+        ]
+    };
+    let [left, right] = samples(0, ahead);
+    stretcher.seek_with_rate(&[&left, &right], tempo);
+
+    let length = (frames.len() as f64 / tempo).round() as usize + behind;
+    let mut stretched = Vec::with_capacity(length);
+    let input = |output: usize| ahead + (output as f64 * tempo).round() as usize;
+    for start in (0..length).step_by(BLOCK) {
+        if !wanted() {
+            return None;
+        }
+        let end = (start + BLOCK).min(length);
+        let [left, right] = samples(input(start), input(end));
+        let mut output = [vec![0.0; end - start], vec![0.0; end - start]];
+        let [out_left, out_right] = &mut output;
+        stretcher.process(&[&left, &right], &mut [out_left, out_right]);
+        let pairs = output[0].iter().zip(&output[1]);
+        stretched.extend(pairs.map(|(&left, &right)| Frame::new(limit(left), limit(right))));
+    }
+    stretched.drain(..behind);
+    Some(stretched)
+}
+
+/// Stretching makes some peaks louder than can be played, which are rounded off
+/// as cutting them off can be heard.
+fn limit(sample: f32) -> f32 {
+    const KNEE: f32 = 0.9;
+    let over = sample.abs() - KNEE;
+    if over > 0.0 {
+        (KNEE + (1.0 - KNEE) * (over / (1.0 - KNEE)).tanh()).copysign(sample)
+    } else {
+        sample
     }
 }
 
@@ -187,6 +305,108 @@ mod tests {
             }
             previous = time;
         }
+    }
+
+    /// A 440 Hz tone with a click every half a second, but not at the start.
+    fn song() -> Song {
+        const RATE: u32 = 44_100;
+        let frames = (0..RATE * 6).map(|i| {
+            let tone = (i as f32 * 440.0 / RATE as f32 * std::f32::consts::TAU).sin() * 0.1;
+            let click = i % (RATE / 2) < 20 && i > RATE / 4;
+            Frame::from_mono(if click { 0.8 } else { tone })
+        });
+        Song(Some(StaticSoundData {
+            sample_rate: RATE,
+            frames: frames.collect(),
+            settings: Default::default(),
+            slice: None,
+        }))
+    }
+
+    /// When the clicks are, in milliseconds.
+    fn clicks(song: &Song) -> Vec<f64> {
+        let sound = song.0.as_ref().unwrap();
+        let ms = 1000.0 / f64::from(sound.sample_rate);
+        let mut clicks: Vec<f64> = Vec::new();
+        for (i, frame) in sound.frames.iter().enumerate() {
+            let now = i as f64 * ms;
+            if frame.left.abs() > 0.45 && clicks.last().is_none_or(|last| now - last > 100.0) {
+                clicks.push(now);
+            }
+        }
+        clicks
+    }
+
+    /// How many times a second it goes from negative to positive.
+    fn frequency(song: &Song) -> f64 {
+        let sound = song.0.as_ref().unwrap();
+        // From between two clicks near the middle.
+        let clicks = clicks(song);
+        let [from, to] = [clicks[3] + 60.0, clicks[4] - 60.0]
+            .map(|ms| (ms / 1000.0 * f64::from(sound.sample_rate)) as usize);
+        let pairs = sound.frames[from..to].windows(2);
+        let count = pairs.filter(|p| p[0].left < 0.0 && p[1].left >= 0.0);
+        count.count() as f64 / ((to - from) as f64 / f64::from(sound.sample_rate))
+    }
+
+    #[test]
+    fn speed_and_pitch_are_separate() {
+        for (speed, pitch) in [(0.75, 1.0), (1.45, 1.0), (1.25, 1.25), (1.0, 1.2)] {
+            let changes = Changes {
+                speed,
+                pitch,
+                ..Changes::default()
+            };
+            let song = song().changed(&changes);
+            assert!((song.duration_ms() - 6000.0 / f64::from(speed)).abs() < 0.1);
+            let clicks = clicks(&song);
+            assert_eq!(clicks.len(), 11, "{changes:?}");
+            for (i, time_ms) in clicks.into_iter().enumerate() {
+                let expected = (i + 1) as f64 * 500.0 / f64::from(speed);
+                assert!((time_ms - expected).abs() < 2.0, "{time_ms} for {expected}");
+            }
+            let expected = 440.0 * f64::from(pitch);
+            let frequency = frequency(&song);
+            assert!((frequency - expected).abs() < 6.0, "{frequency} Hz");
+        }
+    }
+
+    #[test]
+    fn part_of_a_song() {
+        let changes = Changes {
+            start_ms: 1250,
+            end_ms: Some(4000),
+            ..Changes::default()
+        };
+        let song = song().changed(&changes);
+        assert!((song.duration_ms() - 2750.0).abs() < 0.1);
+        let clicks = clicks(&song);
+        assert!((clicks[0] - 250.0).abs() < 0.1, "{clicks:?}");
+        let frames = &song.0.as_ref().unwrap().frames;
+        assert_eq!(frames[0], Frame::ZERO);
+        assert_eq!(frames[frames.len() - 1], Frame::ZERO);
+    }
+
+    #[test]
+    fn stops_when_it_is_not_wanted() {
+        let changes = Changes {
+            speed: 1.5,
+            ..Changes::default()
+        };
+        let checks = std::cell::Cell::new(0);
+        let wanted = || {
+            checks.set(checks.get() + 1);
+            checks.get() < 3
+        };
+        assert!(song().changed_while(&changes, wanted).is_none());
+        assert_eq!(checks.get(), 3);
+    }
+
+    #[test]
+    fn loud_peaks_are_rounded_off() {
+        assert_eq!(limit(-0.5), -0.5);
+        assert!(limit(2.0) <= 1.0 && limit(1.0) > 0.95);
+        assert!(limit(-1.2) < limit(-1.1));
     }
 
     #[test]

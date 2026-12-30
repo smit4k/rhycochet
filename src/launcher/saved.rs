@@ -3,9 +3,11 @@
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
+use clap::ValueEnum;
 use serde_json::{Value, json};
 
 use super::{Look, Mode};
+use crate::changes::{Changes, Mod, SPEEDS};
 use crate::dance::Options;
 use crate::library::Entry;
 use crate::record;
@@ -26,6 +28,8 @@ pub struct Saved {
     pub look: Look,
     pub show_hud: bool,
     pub dance: Options,
+    /// When it starts and ends isn't saved, as that is only for one map.
+    pub changes: Changes,
     pub settings: Settings,
     /// A folder with maps to list as well as those in the game's library.
     pub maps_folder: Option<PathBuf>,
@@ -103,6 +107,7 @@ impl Saved {
             },
             show_hud: json["show_hud"].as_bool().unwrap_or(true),
             dance: dance_from_json(&json["dance"]),
+            changes: changes_from_json(&json["changes"]),
             settings: Settings::from_json(&json["settings"]),
             maps_folder: path(&json["maps_folder"]),
             mode: named(&json["mode"]),
@@ -145,6 +150,11 @@ impl Saved {
                 "size": self.dance.size,
                 "length": self.dance.length,
             },
+            "changes": {
+                "speed": self.changes.speed,
+                "pitch": self.changes.pitch,
+                "mods": self.changes.mods.iter().map(name).collect::<Vec<_>>(),
+            },
             "settings": self.settings.to_json(),
             "maps_folder": self.maps_folder.as_deref().map(text),
             "mode": name(self.mode),
@@ -152,6 +162,22 @@ impl Saved {
             "ffmpeg": self.ffmpeg.as_deref().map(text),
             "game": self.game.as_deref().map(text),
         })
+    }
+}
+
+fn changes_from_json(json: &Value) -> Changes {
+    let speed = |name: &str| {
+        let speed = json[name].as_f64().map(|speed| speed as f32);
+        speed.map_or(1.0, |speed| speed.clamp(*SPEEDS.start(), *SPEEDS.end()))
+    };
+    let mods = json["mods"].as_array().into_iter().flatten();
+    Changes {
+        speed: speed("speed"),
+        pitch: speed("pitch"),
+        mods: mods
+            .filter_map(|name| Mod::from_str(name.as_str()?, true).ok())
+            .collect(),
+        ..Changes::default()
     }
 }
 
@@ -196,6 +222,7 @@ mod tests {
         assert_eq!(saved.look, Look::Stock);
         assert!(saved.show_hud && saved.opened.is_empty());
         assert_eq!(saved.dance, Options::default());
+        assert_eq!(saved.changes, Changes::default());
         assert_eq!(saved.settings, Settings::default());
     }
 
@@ -212,6 +239,12 @@ mod tests {
                     cursor: Cursor::Rainbow,
                     size: 20.0,
                     length: 0.5,
+                },
+                changes: Changes {
+                    speed: 1.25,
+                    pitch: 0.8,
+                    mods: [Mod::Ghost, Mod::DoubleMirror].into_iter().collect(),
+                    ..Changes::default()
                 },
                 settings: Settings::from_json(&json!({"volume": 0.5, "samples": 2})),
                 maps_folder: Some("maps".into()),

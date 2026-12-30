@@ -15,6 +15,7 @@ use winit::keyboard::{Key, NamedKey};
 use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
 
 use crate::audio::{Playback, Song};
+use crate::changes::Changes;
 use crate::dance::Options;
 use crate::game::Game;
 use crate::gpu::Gpu;
@@ -33,20 +34,28 @@ pub fn launch(map: Option<PathBuf>) -> Result<()> {
 
 /// Plays the map in a window until it ends or the window is closed. Graphics
 /// and audio settings are those chosen in the launcher.
-pub fn play(map: Map, options: Options, game: Game, show_hud: bool) -> Result<()> {
+pub fn play(
+    map: Map,
+    options: Options,
+    changes: Changes,
+    game: Game,
+    show_hud: bool,
+) -> Result<()> {
     let song = Song::decode(map.audio)?;
     let mut stage = Stage::new(
-        map.notes,
+        &map.notes,
         map.title.clone(),
         song.duration_ms(),
         game.profile.clone(),
         game.note_colours()?,
         options,
+        changes,
     );
+    changes.check(stage.song_length_ms())?;
     stage.show_hud = show_hud;
     run(Start::Play(Box::new(PlayOnly {
         title: map.title,
-        song,
+        song: song.changed(&changes),
         stage,
         game,
         settings: saved_settings(),

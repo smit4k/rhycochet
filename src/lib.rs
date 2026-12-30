@@ -1,5 +1,6 @@
 pub mod app;
 pub mod audio;
+pub mod changes;
 pub mod dance;
 pub mod game;
 pub mod gpu;

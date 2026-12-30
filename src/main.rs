@@ -6,6 +6,7 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand};
 use rhycochet::app;
 use rhycochet::audio::Song;
+use rhycochet::changes::{Changes, Mod, SPEEDS};
 use rhycochet::dance::{Cursor, Options, Style};
 use rhycochet::game::{Game, Profile};
 use rhycochet::gpu::Gpu;
@@ -34,6 +35,8 @@ enum Command {
     Play {
         map: PathBuf,
         #[command(flatten)]
+        changes: ChangeArgs,
+        #[command(flatten)]
         look: LookArgs,
     },
     /// Save a video of a map being played, which needs ffmpeg
@@ -53,8 +56,59 @@ enum Command {
         #[arg(long, value_enum)]
         encoder: Option<Encoder>,
         #[command(flatten)]
+        changes: ChangeArgs,
+        #[command(flatten)]
         look: LookArgs,
     },
+}
+
+/// How a map is played other than how it was made.
+#[derive(Args)]
+struct ChangeArgs {
+    /// How fast it is, from 0.5 to 2
+    #[arg(long, default_value_t = 1.0, value_parser = parse_speed)]
+    speed: f32,
+    /// How high the song sounds, from 0.5 to 2. The speed doesn't change this
+    #[arg(long, default_value_t = 1.0, value_parser = parse_speed)]
+    pitch: f32,
+    /// Where in the song to start, such as 1:30 or 90
+    #[arg(long, value_name = "TIME", default_value = "0", value_parser = parse_time)]
+    start: u32,
+    /// Where in the song to end
+    #[arg(long, value_name = "TIME", value_parser = parse_time)]
+    end: Option<u32>,
+    /// Mods to use, with commas in between
+    #[arg(long, value_enum, value_delimiter = ',')]
+    mods: Vec<Mod>,
+}
+
+impl ChangeArgs {
+    fn changes(&self) -> Changes {
+        Changes {
+            speed: self.speed,
+            pitch: self.pitch,
+            start_ms: self.start,
+            end_ms: self.end,
+            mods: self.mods.iter().copied().collect(),
+        }
+    }
+}
+
+fn parse_speed(text: &str) -> Result<f32, String> {
+    let speed = text.trim_end_matches('x').parse().ok();
+    let speed = speed.filter(|speed| SPEEDS.contains(speed));
+    speed.ok_or_else(|| "it has to be from 0.5 to 2".to_owned())
+}
+
+/// Reads minutes and seconds, or only seconds, as milliseconds.
+fn parse_time(text: &str) -> Result<u32, String> {
+    let (minutes, seconds) = text.split_once(':').unwrap_or(("0", text));
+    let time = minutes.parse::<u32>().ok().zip(seconds.parse::<f64>().ok());
+    let time = time.filter(|(_, seconds)| (0.0..1e6).contains(seconds));
+    let ms = time.map(|(minutes, seconds)| f64::from(minutes) * 6e4 + seconds * 1e3);
+    let ms = ms.filter(|&ms| ms < f64::from(u32::MAX));
+    ms.map(|ms| ms.round() as u32)
+        .ok_or_else(|| "it has to be like 1:30 or 90".to_owned())
 }
 
 /// What a map looks like while it is played.
@@ -126,9 +180,10 @@ fn main() -> Result<()> {
     };
     match command {
         Command::Info { map } => info(&map),
-        Command::Play { map, look } => {
+        Command::Play { map, changes, look } => {
             let map = Map::load(&map)?;
-            app::play(map, look.options(), look.game()?, !look.no_hud)
+            let changes = changes.changes();
+            app::play(map, look.options(), changes, look.game()?, !look.no_hud)
         }
         Command::Record {
             map,
@@ -137,8 +192,10 @@ fn main() -> Result<()> {
             fps,
             quality,
             encoder,
+            changes,
             look,
         } => {
+            let changes = changes.changes();
             let saved = saved_recording();
             let video = Video {
                 resolution: resolution.unwrap_or(saved.video.resolution),
@@ -154,13 +211,15 @@ fn main() -> Result<()> {
             let game = look.game()?;
             let song = Song::decode(map.audio)?;
             let mut stage = Stage::new(
-                map.notes,
+                &map.notes,
                 map.title,
                 song.duration_ms(),
                 game.profile.clone(),
                 game.note_colours()?,
                 look.options(),
+                changes,
             );
+            changes.check(stage.song_length_ms())?;
             stage.show_hud = !look.no_hud;
             let scene = Scene {
                 renderer: gpu.renderer(&game, saved.samples)?,
@@ -168,7 +227,7 @@ fn main() -> Result<()> {
             };
             let recording = Recording {
                 scene,
-                song,
+                song: song.changed(&changes),
                 video,
                 ffmpeg,
                 output: output.clone(),
@@ -249,5 +308,25 @@ fn audio_format(bytes: &[u8]) -> &'static str {
         [0xFF, b, ..] if b & 0xE0 == 0xE0 => "MP3",
         [b'R', b'I', b'F', b'F', ..] => "WAV",
         _ => "unknown format",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn times() {
+        assert_eq!(parse_time("90"), Ok(90_000));
+        assert_eq!(parse_time("1:30.5"), Ok(90_500));
+        for wrong in ["", "1:", "-5", "1:2:3", "nan", "99999999:0"] {
+            assert!(parse_time(wrong).is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn speeds() {
+        assert_eq!(parse_speed("1.25x"), Ok(1.25));
+        assert!(parse_speed("3").is_err() && parse_speed("nan").is_err());
     }
 }

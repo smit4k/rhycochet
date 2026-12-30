@@ -218,6 +218,7 @@ fn random(seed: f64) -> f32 {
 /// off its borders.
 pub struct Path {
     curves: Vec<Curve>,
+    scale: f32,
 }
 
 impl Path {
@@ -227,7 +228,13 @@ impl Path {
                 curve.pause();
             }
         }
-        Self { curves }
+        Self { curves, scale: 1.0 }
+    }
+
+    /// Makes the whole path larger, along with its borders.
+    pub fn scaled(mut self, scale: f32) -> Self {
+        self.scale *= scale;
+        self
     }
 }
 
@@ -236,7 +243,7 @@ impl Mover for Path {
     fn position(&self, time_ms: f64) -> Vec2 {
         let next = self.curves.partition_point(|c| c.end_ms <= time_ms);
         let curve = self.curves.get(next).or(self.curves.last());
-        curve.map_or(Vec2::ZERO, |curve| from_pixels(curve.position(time_ms)))
+        curve.map_or(Vec2::ZERO, |curve| from_pixels(curve.position(time_ms))) * self.scale
     }
 }
 

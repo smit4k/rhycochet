@@ -7,8 +7,9 @@ mod view;
 mod widgets;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{Sender, channel};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use clap::ValueEnum;
@@ -19,6 +20,7 @@ use winit::window::Window;
 
 use crate::app::Display;
 use crate::audio::Song;
+use crate::changes::Changes;
 use crate::dance::Options;
 use crate::game::{Game, GameFiles, Profile};
 use crate::library::{self, Entry};
@@ -59,6 +61,8 @@ pub fn saved_recording() -> SavedRecording {
 /// Something that was being done in the background is finished.
 pub enum Message {
     Decoded(PathBuf, Box<Result<Song>>),
+    /// A map's song has been changed to how it will be played.
+    Changed(PathBuf, Changes, Box<Song>),
     Picked(Pick, PathBuf),
     /// The maps in a folder.
     Listed(PathBuf, Vec<Entry>),
@@ -104,6 +108,7 @@ enum Action {
     SetLook(Look),
     ToggleHud,
     SetDance(Options),
+    SetChanges(Changes),
     SetSettings(Settings),
     RemoveMapsFolder,
     ResetVideosFolder,
@@ -129,6 +134,7 @@ enum Mode {
 enum Menu {
     Style,
     Cursor,
+    Mods,
     Mode,
 }
 
@@ -138,7 +144,43 @@ struct Selected {
     map: Map,
     /// `None` until it has been decoded.
     song: Option<Song>,
+    /// How the song will be played, and what changes that is for.
+    changed_song: Option<(Changes, Song)>,
+    /// What is being made at the moment, which stops if this is dropped.
+    changing: Option<(Changes, Arc<()>)>,
     since: Instant,
+}
+
+impl Selected {
+    /// How long it is before any changes.
+    fn length_ms(&self) -> u32 {
+        let song_ms = self.song.as_ref().map_or(0.0, Song::duration_ms) as u32;
+        song_ms.max(self.map.notes.last().map_or(0, |note| note.time_ms))
+    }
+
+    /// Returns the song as it will be played, or starts making it if it isn't
+    /// ready yet.
+    fn changed_song(&mut self, changes: Changes, proxy: &EventLoopProxy<Message>) -> Option<&Song> {
+        let changes = changes.of_song();
+        let song = self.song.as_ref()?;
+        let is_ready = |(made_for, _): &&(Changes, Song)| *made_for == changes;
+        let is_changing = self.changing.as_ref().is_some_and(|(to, _)| *to == changes);
+        if self.changed_song.as_ref().filter(is_ready).is_none() && !is_changing {
+            let handle = Arc::new(());
+            let wanted = Arc::downgrade(&handle);
+            self.changing = Some((changes, handle));
+            let (song, path, proxy) = (song.clone(), self.entry.path.clone(), proxy.clone());
+            std::thread::spawn(move || {
+                let wanted = || wanted.strong_count() > 0;
+                if let Some(song) = song.changed_while(&changes, wanted) {
+                    // If this fails then the window is closed.
+                    let _ = proxy.send_event(Message::Changed(path, changes, Box::new(song)));
+                }
+            });
+        }
+        let ready = self.changed_song.as_ref().filter(is_ready);
+        ready.map(|(_, song)| song)
+    }
 }
 
 pub struct Launcher {
@@ -164,6 +206,8 @@ pub struct Launcher {
     animation: view::Animation,
     /// What is open, and where its bottom left is.
     menu: Option<(Menu, Vec2)>,
+    /// Which end of the part to play is being dragged.
+    dragged_end: Option<usize>,
     /// The page of the settings that is open.
     tab: Option<Tab>,
     /// The kinds of anti-aliasing that can be used.
@@ -200,6 +244,7 @@ impl Launcher {
             dragging_file: false,
             animation: view::Animation::new(&saved),
             menu: None,
+            dragged_end: None,
             tab: None,
             sample_counts: display.gpu.sample_counts.clone(),
             unsaved: false,
@@ -342,18 +387,58 @@ impl Launcher {
                 let map = &selected.map;
                 let song_ms = selected.song.as_ref().map_or(0.0, Song::duration_ms);
                 let mut stage = Stage::new(
-                    map.notes.clone(),
+                    &map.notes,
                     map.title.clone(),
                     song_ms,
                     game.profile.clone(),
                     game.note_colours()?,
                     self.saved.dance,
+                    self.saved.changes,
                 );
                 stage.show_hud = self.saved.show_hud;
                 Some(stage)
             }
             _ => None,
         })
+    }
+
+    fn set_changes(&mut self, changes: Changes) -> Result<()> {
+        let previous = std::mem::replace(&mut self.saved.changes, changes);
+        self.unsaved = true;
+        self.play_when_ready = false;
+        let playing_ms = self.preview_ms();
+        self.update_stage()?;
+        let (Some(stage), Some(selected)) = (&self.stage, &mut self.selected) else {
+            return Ok(());
+        };
+        // The preview goes to where it now starts, or else stays where it is.
+        let is_cut = |changes: Changes| (changes.start_ms, changes.end_ms);
+        let elapsed_ms = if is_cut(changes) != is_cut(previous) {
+            0.0
+        } else {
+            changes.played_ms(previous.song_ms(playing_ms)) - preview_start_ms(stage)
+        };
+        let elapsed = Duration::from_secs_f64(elapsed_ms.max(0.0) / 1000.0);
+        let now = Instant::now();
+        selected.since = now.checked_sub(elapsed).unwrap_or(now);
+        Ok(())
+    }
+
+    /// What is being shown of the selected map, as a time while playing it.
+    fn preview_ms(&self) -> f64 {
+        let (Some(stage), Some(selected)) = (&self.stage, &self.selected) else {
+            return 0.0;
+        };
+        let start_ms = preview_start_ms(stage);
+        let elapsed_ms = selected.since.elapsed().as_secs_f64() * 1000.0;
+        start_ms + elapsed_ms % (stage.length_ms() - start_ms).max(1.0)
+    }
+
+    /// The selected map's song, as it will be played.
+    fn song(&mut self) -> Result<Song> {
+        let selected = self.selected.as_mut().context("no map is selected")?;
+        let song = selected.changed_song(self.saved.changes, &self.proxy);
+        song.cloned().context("the song isn't ready")
     }
 
     /// Starts saving the selected map as a video, in the background.
@@ -369,8 +454,8 @@ impl Launcher {
         let Some(ffmpeg) = self.ffmpeg.clone() else {
             return Ok(());
         };
+        let song = self.song()?;
         let selected = self.selected.as_ref().context("no map is selected")?;
-        let song = selected.song.clone().context("the song isn't ready")?;
         let title = selected.map.title.clone();
         let game = self.game.as_ref().context("there is nothing to show")?;
         let samples = self.saved.settings.graphics.samples;
@@ -417,8 +502,14 @@ impl Launcher {
             entry,
             map,
             song: None,
+            changed_song: None,
+            changing: None,
             since: Instant::now(),
         });
+        // These were for the previous map.
+        self.saved.changes.start_ms = 0;
+        self.saved.changes.end_ms = None;
+        self.dragged_end = None;
         self.play_when_ready = false;
         self.needs_ffmpeg = false;
         self.error = None;
@@ -478,6 +569,19 @@ impl Launcher {
                 // Another map has been selected since.
                 _ => Ok(()),
             },
+            Message::Changed(path, changes, song) => {
+                if let Some(selected) = &mut self.selected
+                    && selected.entry.path == path
+                    && selected
+                        .changing
+                        .as_ref()
+                        .is_some_and(|(to, _)| *to == changes)
+                {
+                    selected.changing = None;
+                    selected.changed_song = Some((changes, *song));
+                }
+                Ok(())
+            }
             Message::Picked(Pick::Map, path) => {
                 self.open(&path);
                 Ok(())
@@ -626,6 +730,7 @@ impl Launcher {
                 }
                 Ok(())
             }
+            Some(Action::SetChanges(changes)) => self.set_changes(changes),
             Some(Action::SetSettings(settings)) => self.set_settings(settings, display),
             Some(Action::RemoveMapsFolder) => {
                 self.set_maps_folder(None);
@@ -671,8 +776,10 @@ impl Launcher {
             self.unsaved = false;
             self.saved.save();
         }
-        let ready = self.selected.as_ref().is_some_and(|s| s.song.is_some());
-        let start = self.play_when_ready && ready && self.can_play();
+        // This can take a while, so it starts before it is needed, but not while
+        // something is still being dragged.
+        let ready = ui.mouse.pressed_at.is_none() && self.song().is_ok();
+        let start = self.play_when_ready && self.can_play() && ready;
         if start && self.saved.mode == Mode::Record {
             if let Err(error) = self.record(display) {
                 self.show_error(&error);
@@ -683,9 +790,9 @@ impl Launcher {
     }
 
     fn draw_preview(&mut self, display: &Display, [width, height]: [u32; 2]) {
-        let (Some(renderer), Some(stage), Some(selected)) =
-            (&mut self.renderer, &self.stage, &self.selected)
-        else {
+        // It repeats, leaving out any silence at the start.
+        let time_ms = self.preview_ms();
+        let (Some(renderer), Some(stage)) = (&mut self.renderer, &self.stage) else {
             return;
         };
         let texture = match self.preview.take() {
@@ -693,12 +800,6 @@ impl Launcher {
             _ => display.gpu.picture(width, height),
         };
         let texture = self.preview.insert(texture);
-
-        // It repeats, leaving out any silence at the start.
-        let first_note = selected.map.notes.first().map_or(0, |note| note.time_ms);
-        let start_ms = f64::from(first_note) - 1000.0;
-        let elapsed_ms = selected.since.elapsed().as_secs_f64() * 1000.0;
-        let time_ms = start_ms + elapsed_ms % (stage.length_ms() - start_ms).max(1.0);
         let (device, queue) = (&display.gpu.device, &display.gpu.queue);
         renderer.draw(device, queue, texture, stage, time_ms);
     }
@@ -707,8 +808,8 @@ impl Launcher {
     /// back with [`Self::finished`].
     pub fn start(&mut self) -> Result<(Scene, Song, String)> {
         self.play_when_ready = false;
+        let song = self.song()?;
         let selected = self.selected.as_ref().context("no map is selected")?;
-        let song = selected.song.clone().context("the song isn't ready")?;
         let scene = Scene {
             stage: self.stage.take().context("there is nothing to show")?,
             renderer: self.renderer.take().context("there is nothing to show")?,
@@ -727,6 +828,11 @@ impl Launcher {
             self.show_error(&error);
         }
     }
+}
+
+/// Where the preview starts from.
+fn preview_start_ms(stage: &Stage) -> f64 {
+    stage.first_note_ms() - 1000.0
 }
 
 /// Decodes songs on another thread, as it can take a while. Only the newest

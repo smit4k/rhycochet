@@ -33,6 +33,8 @@ pub struct Profile {
     pub spawn_distance: f32,
     /// The part of the approach that notes fade in over, from 0 to 1.
     pub fade_length: f32,
+    /// Whether notes fade a bit before they arrive.
+    pub half_ghost: bool,
 
     pub border_skin: String,
     pub border_colour: Vec3,
@@ -206,6 +208,7 @@ impl Profile {
             approach_rate: s.number("ApproachRate", 40.0).max(0.1),
             spawn_distance: s.number("SpawnDistance", 40.0).max(0.1),
             fade_length: s.number("FadeLength", 0.5),
+            half_ghost: s.flag("HalfGhost", false),
             border_skin: s.text("BorderSkin", "Textures/Game/borders/border.png"),
             border_colour: s.colour("BorderColor", [255.0; 3]),
             border_opacity: s.number("BorderOpacity", 1.0),
@@ -345,7 +348,6 @@ impl Settings {
                 on("CursorTrailEnabled") && self.flag("CursorTrailGradientEnabled", true),
                 "cursor trail gradient",
             ),
-            (on("HalfGhost"), "half ghost"),
             (
                 differs("PlayfieldComboTextOpacity", 0.05, 0.0),
                 "combo text",

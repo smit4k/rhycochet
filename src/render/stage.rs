@@ -9,6 +9,7 @@ use glam::{Vec2, Vec3, Vec4};
 
 use super::glow::Glow;
 use super::text::{Alignment, Typesetter};
+use crate::changes::{Changes, Mod};
 use crate::dance::{self, Mover, START_MS};
 use crate::game::{Profile, Rays, Trail};
 use crate::map::Note;
@@ -48,15 +49,21 @@ const TEXT_SUPERSAMPLING: f32 = 2.0;
 
 /// Everything about a map and the player's settings that affects how it looks.
 pub struct Stage {
+    /// When and where they are played, but closer together than they should be
+    /// if the grid is larger.
     notes: Vec<Note>,
+    /// How many notes there were before the first of these.
+    skipped: usize,
     note_colours: Vec<Vec3>,
     title: String,
+    /// Before any changes.
     song_length_ms: f64,
     profile: Profile,
     mover: Box<dyn Mover>,
     /// `None` for the game's own cursor.
     glow: Option<Glow>,
     options: dance::Options,
+    changes: Changes,
     /// Whether to show what is around the playfield.
     pub show_hud: bool,
     length_ms: f64,
@@ -232,26 +239,37 @@ const HEALTH_BAR: BarShape = BarShape {
 };
 
 impl Stage {
+    /// `notes` and `song_length_ms` are from before any changes.
     pub fn new(
-        notes: Vec<Note>,
+        notes: &[Note],
         title: String,
         song_length_ms: f64,
         profile: Profile,
         note_colours: Vec<Vec3>,
         options: dance::Options,
+        changes: Changes,
     ) -> Self {
-        let last_note_ms = notes.last().map_or(0.0, |note| f64::from(note.time_ms));
-        let length_ms = song_length_ms.max(last_note_ms + AFTER_LAST_NOTE_MS);
-        let mover = Box::new(options.style.plan(&notes, length_ms));
+        let last_note_ms = |notes: &[Note]| notes.last().map_or(0.0, |n| f64::from(n.time_ms));
+        let song_length_ms = song_length_ms.max(last_note_ms(notes));
+        let (notes, skipped) = changes.notes(notes);
+        let after_last_ms = last_note_ms(&notes) + AFTER_LAST_NOTE_MS;
+        let mut length_ms = changes.played_ms(song_length_ms).max(after_last_ms);
+        if let Some(end_ms) = changes.end_ms {
+            length_ms = length_ms.min(changes.played_ms(end_ms.into()));
+        }
+        let path = options.style.plan(&notes, length_ms);
+        let mover = Box::new(path.scaled(changes.mods.scale()));
         let mut stage = Self {
             notes,
+            skipped,
             note_colours,
             title,
-            song_length_ms: song_length_ms.max(last_note_ms),
+            song_length_ms,
             profile,
             mover,
             glow: None,
             options,
+            changes,
             show_hud: true,
             length_ms,
         };
@@ -262,7 +280,8 @@ impl Stage {
     pub fn set_options(&mut self, options: dance::Options) {
         let previous = std::mem::replace(&mut self.options, options);
         if options.style != previous.style {
-            self.mover = Box::new(options.style.plan(&self.notes, self.length_ms));
+            let path = options.style.plan(&self.notes, self.length_ms);
+            self.mover = Box::new(path.scaled(self.changes.mods.scale()));
         } else if let Some(glow) = &mut self.glow
             && options.length == previous.length
             && options.cursor != dance::Cursor::Rhythia
@@ -278,6 +297,20 @@ impl Stage {
         let mover = self.mover.as_ref();
         self.glow = (self.options.cursor != dance::Cursor::Rhythia)
             .then(|| Glow::new(self.options, mover, START_MS, self.length_ms));
+    }
+
+    pub fn changes(&self) -> Changes {
+        self.changes
+    }
+
+    /// How long the song is, from before any changes.
+    pub fn song_length_ms(&self) -> f64 {
+        self.song_length_ms
+    }
+
+    /// When the first note is played.
+    pub fn first_note_ms(&self) -> f64 {
+        self.notes.first().map_or(0.0, |n| f64::from(n.time_ms))
     }
 
     /// When there is nothing left to show.
@@ -371,6 +404,14 @@ impl Stage {
         let profile = &self.profile;
         let approach_ms = profile.spawn_distance / profile.approach_rate * 1000.0;
         let speed = profile.approach_rate * SPEED_SCALE / 1000.0;
+        let mods = self.changes.mods;
+        let vanishes = if mods.has(Mod::Ghost) {
+            Some(GHOST)
+        } else if mods.has(Mod::HalfGhost) || profile.half_ghost {
+            Some(HALF_GHOST)
+        } else {
+            None
+        };
         let start = self
             .notes
             .partition_point(|n| f64::from(n.time_ms) <= time_ms);
@@ -380,13 +421,22 @@ impl Stage {
         for (i, note) in (start..end).zip(&self.notes[start..end]).rev() {
             let time_left = (f64::from(note.time_ms) - time_ms) as f32;
             let fade_ms = (approach_ms * profile.fade_length).max(1e-3);
-            let opacity = ((approach_ms - time_left) / fade_ms).min(1.0) * profile.note_opacity;
+            let mut opacity = ((approach_ms - time_left) / fade_ms).min(1.0);
+            if let Some(vanish) = &vanishes {
+                opacity = opacity.min(vanish.opacity(time_left));
+            }
+            let index = self.skipped + i;
+            let mut position = note.position * mods.scale();
+            if mods.has(Mod::Chaos) {
+                position += chaos(index, time_left * self.changes.speed);
+            }
             frame.image(
                 Image::Note,
                 &playfield.behind(speed * time_left),
-                note.position,
+                position,
                 Vec2::splat(profile.note_scale),
-                self.note_colours[i % self.note_colours.len()].extend(opacity),
+                self.note_colours[index % self.note_colours.len()]
+                    .extend(opacity * profile.note_opacity),
             );
         }
     }
@@ -443,7 +493,8 @@ impl Stage {
             colour: profile.text_colour.extend(opacity),
         };
 
-        let elapsed_ms = time_ms.clamp(0.0, self.song_length_ms);
+        let song_ms = self.changes.song_ms(time_ms);
+        let elapsed_ms = song_ms.clamp(0.0, self.song_length_ms);
         if profile.song_info {
             let title = Vec2::new(0.0, 0.3411);
             text(frame, &top, &self.title, title, style(TITLE_SIZE, 1.0));
@@ -527,6 +578,43 @@ impl Stage {
         self.notes
             .partition_point(|n| f64::from(n.time_ms) <= time_ms)
     }
+}
+
+/// How notes fade before they arrive, by how long is left until they do. These
+/// and [`chaos`] are based on Sound Space Plus, the old version of the game,
+/// copyright (c) 2022 Basil, licensed under MIT:
+/// https://github.com/Rhythia/sound-space-plus
+struct Vanish {
+    start_ms: f32,
+    end_ms: f32,
+    /// How much of its opacity it loses.
+    amount: f32,
+}
+
+const GHOST: Vanish = Vanish {
+    start_ms: 360.0,
+    end_ms: 120.0,
+    amount: 1.0,
+};
+const HALF_GHOST: Vanish = Vanish {
+    start_ms: 240.0,
+    end_ms: 60.0,
+    amount: 0.8,
+};
+
+impl Vanish {
+    fn opacity(&self, time_left: f32) -> f32 {
+        let left = (time_left - self.end_ms) / (self.start_ms - self.end_ms);
+        1.0 - self.amount * (1.0 - left.clamp(0.0, 1.0).powf(1.3))
+    }
+}
+
+/// How far a note is from where it will be hit, which is in a random direction
+/// that is always the same for the same note.
+fn chaos(index: usize, time_left: f32) -> Vec2 {
+    let turn = (index as f64 * 0.754_877_666).sin() * 43758.5453;
+    let direction = Vec2::from_angle(turn.fract() as f32 * TAU);
+    direction * 2.0 * ((time_left - 250.0).max(0.0) / 400.0).powf(1.5)
 }
 
 fn add_glow(frame: &mut Frame, playfield: &Plane, glow: &Glow, cursor: Vec2, time_ms: f64) {
@@ -659,18 +747,31 @@ mod tests {
     };
 
     fn stage(times_ms: &[u32], song_length_ms: f64) -> Stage {
+        changed_stage(times_ms, song_length_ms, Changes::default())
+    }
+
+    fn changed_stage(times_ms: &[u32], song_length_ms: f64, changes: Changes) -> Stage {
         let notes = times_ms.iter().map(|&time_ms| Note {
             time_ms,
             position: Vec2::ONE,
         });
         Stage::new(
-            notes.collect(),
+            &notes.collect::<Vec<_>>(),
             "Title".to_owned(),
             song_length_ms,
             Profile::default(),
             vec![Vec3::X, Vec3::Y],
             dance::Options::default(),
+            changes,
         )
+    }
+
+    fn with_mods(times_ms: &[u32], mods: &[Mod]) -> Stage {
+        let changes = Changes {
+            mods: mods.iter().copied().collect(),
+            ..Changes::default()
+        };
+        changed_stage(times_ms, 0.0, changes)
     }
 
     /// The depth, opacity and red of each visible note.
@@ -704,6 +805,57 @@ mod tests {
     }
 
     #[test]
+    fn notes_approach_the_same_at_any_speed() {
+        let changes = Changes {
+            speed: 2.0,
+            start_ms: 1500,
+            ..Changes::default()
+        };
+        let stage = changed_stage(&[1000, 3500], 5000.0, changes);
+        assert_eq!(stage.length_ms(), 2000.0);
+        assert_eq!(stage.first_note_ms(), 1000.0);
+        let [(depth, opacity, red)] = visible(&stage, 250.0)[..] else {
+            panic!("expected one note");
+        };
+        assert!((depth - 30.3).abs() < 1e-3 && (opacity - 0.5).abs() < 1e-3);
+        // It is still the second note.
+        assert_eq!(red, 0.0);
+    }
+
+    #[test]
+    fn ghosts_vanish() {
+        let opacity = |mods: &[Mod], time_left: f64| {
+            let notes = visible(&with_mods(&[2000], mods), 2000.0 - time_left);
+            notes.first().map_or(0.0, |note| note.1)
+        };
+        assert_eq!(opacity(&[Mod::Ghost], 400.0), 1.0);
+        assert!((0.3..0.5).contains(&opacity(&[Mod::Ghost], 240.0)));
+        assert_eq!(opacity(&[Mod::Ghost], 100.0), 0.0);
+        assert_eq!(opacity(&[Mod::HalfGhost], 250.0), 1.0);
+        assert!((opacity(&[Mod::HalfGhost], 30.0) - 0.2).abs() < 1e-3);
+        // Fading in still works.
+        assert_eq!(opacity(&[Mod::Ghost], 750.0), opacity(&[], 750.0));
+    }
+
+    #[test]
+    fn hard_rock_and_chaos_move_notes_that_still_get_hit() {
+        for mods in [&[Mod::HardRock][..], &[Mod::HardRock, Mod::Chaos]] {
+            let stage = with_mods(&[2000, 2400], mods);
+            let mut frame = Frame::default();
+            stage.add_notes(&mut frame, &PLAYFIELD, 1900.0);
+            let corners: Vec<_> = frame.vertices.iter().rev().take(6).collect();
+            let sum: Vec2 = corners.iter().map(|v| Vec2::from_slice(&v.position)).sum();
+            let centre = sum / 6.0;
+            assert!(centre.abs_diff_eq(Vec2::splat(1.35), 1e-3), "{centre}");
+            let cursor = stage.mover.position(2000.0);
+            assert!(cursor.abs_diff_eq(centre, 1e-2), "{cursor}");
+        }
+        assert_eq!(chaos(5, 200.0), Vec2::ZERO);
+        assert!((chaos(5, 650.0).length() - 2.0).abs() < 1e-3);
+        assert_ne!(chaos(5, 650.0), chaos(6, 650.0));
+    }
+
+    #[test]
     fn grade_appears_after_the_first_note() {
         let stage = stage(&[1000], 0.0);
         let has_grade = |time_ms| {
@@ -719,6 +871,20 @@ mod tests {
     fn length_covers_the_song_and_last_note() {
         assert_eq!(stage(&[5000], 0.0).length_ms(), 6000.0);
         assert_eq!(stage(&[], 9000.0).length_ms(), 9000.0);
+    }
+
+    #[test]
+    fn ends_exactly_when_it_is_told_to() {
+        let end = |end_ms| {
+            let changes = Changes {
+                start_ms: 1000,
+                end_ms: Some(end_ms),
+                ..Changes::default()
+            };
+            changed_stage(&[2900, 5000], 0.0, changes).length_ms()
+        };
+        assert_eq!(end(3000), 2000.0);
+        assert_eq!(end(90_000), 5000.0);
     }
 
     #[test]

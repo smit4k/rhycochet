@@ -5,7 +5,7 @@ use std::ops::Range;
 use glam::Vec2;
 
 use crate::ui::theme::{BACKGROUND, BORDER, HOVER, MUTED, SEGMENT, TEXT, TRACK};
-use crate::ui::{Align, Rect, Style, Ui, Weight};
+use crate::ui::{Align, Mouse, Rect, Style, Ui, Weight};
 
 pub const SMALL: Style = Style::new(12.0, Weight::Regular, MUTED);
 
@@ -54,6 +54,49 @@ pub fn slider(ui: &mut Ui, x: f32, y: f32, width: f32, part: Option<f32>) -> Opt
     };
     let part = (to.x - track.min.x) / width;
     area.contains(from).then(|| part.clamp(0.0, 1.0))
+}
+
+/// Chooses part of something, by where it starts and ends. `dragged` is which of
+/// them is being dragged. Returns where that is being dragged to.
+pub fn range_slider(
+    ui: &mut Ui,
+    x: f32,
+    y: f32,
+    width: f32,
+    ends: [f32; 2],
+    dragged: &mut Option<usize>,
+) -> Option<(usize, f32)> {
+    let [start, end] = ends.map(|part| x + part * width);
+    ui.fill(Rect::new(x, y - 2.0, width, 4.0), 2.0, SEGMENT);
+    ui.fill(Rect::new(start, y - 2.0, end - start, 4.0), 2.0, MUTED);
+    for end in [start, end] {
+        ui.fill(Rect::new(end - 3.0, y - 8.0, 6.0, 16.0), 3.0, TEXT);
+    }
+
+    let area = Rect::new(x - 8.0, y - 14.0, width + 16.0, 28.0);
+    ui.button(area, area);
+    let (which, to) = drag_end(&ui.mouse, area, [start, end], dragged)?;
+    Some((which, ((to - x) / width).clamp(0.0, 1.0)))
+}
+
+/// Which of two ends is being dragged, and where to.
+fn drag_end(
+    mouse: &Mouse,
+    area: Rect,
+    ends: [f32; 2],
+    dragged: &mut Option<usize>,
+) -> Option<(usize, f32)> {
+    // It stays the same one until it is let go of, however far it goes.
+    let current = dragged.take();
+    let from = mouse.click.map(|[from, _]| from).or(mouse.pressed_at);
+    let from = from.filter(|&from| area.contains(from))?;
+    let [start, end] = ends.map(|x| (from.x - x).abs());
+    let which = current.unwrap_or(usize::from(start > end));
+    if mouse.click.is_none() {
+        *dragged = Some(which);
+    }
+    let to = mouse.click.map(|[_, to]| to).or(mouse.position)?;
+    Some((which, to.x))
 }
 
 /// The value that is `part` of the way along a range. It is easy to get back to
@@ -117,6 +160,32 @@ pub fn segments(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_same_end_is_dragged_until_it_is_let_go_of() {
+        let area = Rect::new(0.0, 0.0, 100.0, 20.0);
+        let at = |x| Vec2::new(x, 10.0);
+        let mut dragged = None;
+        let mut mouse = Mouse {
+            pressed_at: Some(at(12.0)),
+            position: Some(at(12.0)),
+            ..Mouse::default()
+        };
+        let mut drag = |mouse: &Mouse, ends| drag_end(mouse, area, ends, &mut dragged);
+        assert_eq!(drag(&mouse, [10.0, 90.0]), Some((0, 12.0)));
+        // Even if it is unknown where the mouse is for a moment.
+        mouse.position = None;
+        assert_eq!(drag(&mouse, [12.0, 90.0]), None);
+        // The other end is closer to where it was pressed now.
+        mouse.position = Some(at(85.0));
+        assert_eq!(drag(&mouse, [80.0, 20.0]), Some((0, 85.0)));
+        mouse.click = mouse.pressed_at.take().map(|from| [from, at(88.0)]);
+        assert_eq!(drag(&mouse, [80.0, 20.0]), Some((0, 88.0)));
+        mouse.click = Some([at(75.0), at(70.0)]);
+        assert_eq!(drag(&mouse, [10.0, 90.0]), Some((1, 70.0)));
+        mouse.click = Some([at(200.0), at(70.0)]);
+        assert_eq!(drag(&mouse, [10.0, 90.0]), None);
+    }
 
     #[test]
     fn sliders_stick_to_the_default() {

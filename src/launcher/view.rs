@@ -7,8 +7,9 @@ use glam::{Vec2, Vec4};
 
 use super::panel::{Switches, Tab};
 use super::saved::{LENGTHS, SIZES, Saved};
-use super::widgets::{SMALL, SWITCH_WIDTH, slider, switch, text_button, value_at};
+use super::widgets::{SMALL, SWITCH_WIDTH, range_slider, slider, switch, text_button, value_at};
 use super::{Action, Launcher, Look, Menu, Mode, Pick};
+use crate::changes::{Changes, Mod, SPEEDS};
 use crate::dance::{self, Cursor, Options};
 use crate::library::Entry;
 use crate::settings::name;
@@ -21,9 +22,9 @@ const SIDEBAR_WIDTH: f32 = 300.0;
 const SIDEBAR_TOP: f32 = 100.0;
 const SIDEBAR_BOTTOM: f32 = 44.0;
 const HEADER_HEIGHT: f32 = 60.0;
-const CONTROLS_HEIGHT: f32 = 104.0;
+const CONTROLS_HEIGHT: f32 = 146.0;
 /// How far each row of controls is from the top of them all.
-const CONTROL_ROWS: [f32; 2] = [32.0, 74.0];
+const CONTROL_ROWS: [f32; 3] = [32.0, 74.0, 116.0];
 const MENU_WIDTH: f32 = 300.0;
 /// How tall the panel for a recording is.
 const RECORDING_HEIGHT: f32 = 44.0;
@@ -32,6 +33,8 @@ const ROW_HEIGHT: f32 = 48.0;
 const ROW_SPACING: f32 = 4.0;
 const PADDING: f32 = 16.0;
 const SLIDER_WIDTH: f32 = 64.0;
+/// The least of a map that can be chosen to play.
+const SHORTEST_MS: u32 = 1000;
 
 const BODY: Style = Style::new(13.0, Weight::Medium, TEXT);
 
@@ -102,6 +105,7 @@ impl Launcher {
         action = self.view_messages(ui, preview).or(action);
         let controls = Rect::new(left + 1.0, preview.max.y, width - 1.0, CONTROLS_HEIGHT);
         action = self.view_dance(ui, controls).or(action);
+        action = self.view_changes(ui, controls).or(action);
         action = self.view_controls(ui, controls, seconds).or(action);
         ui.mouse = mouse;
         if let Some((menu, corner)) = menu {
@@ -422,31 +426,7 @@ impl Launcher {
                 titles::<Cursor>(),
             ),
         ] {
-            // It stays the same size whatever is chosen.
-            let widths = all.iter().map(|name| ui.width(name, SMALL));
-            let value_width = widths.fold(0.0, f32::max);
-            let label_width = ui.width(label, SMALL);
-            let width = label_width + value_width + 44.0;
-            let button = Rect::new(x, y - 16.0, width, 32.0);
-            let response = ui.button(button, button);
-            let open = self.menu.is_some_and(|(open, _)| open == menu);
-            let bright = open || response.hovered || response.pressed;
-            ui.fill(button, 8.0, TRACK);
-            ui.outline(button, 8.0, if bright { SEGMENT } else { BORDER });
-            ui.text(label, x + 10.0, y, Align::Left, label_width + 1.0, SMALL);
-            let style = Style {
-                colour: TEXT,
-                ..SMALL
-            };
-            let left = x + label_width + 18.0;
-            ui.text(&chosen, left, y, Align::Left, value_width + 1.0, style);
-            let colour = if bright { TEXT } else { FAINT };
-            let style = Style::new(7.0, Weight::Regular, colour);
-            ui.text("▼", button.max.x - 10.0, y, Align::Right, 12.0, style);
-            if response.clicked {
-                self.menu = Some((menu, Vec2::new(x, y - 20.0)));
-            }
-            x = button.max.x + 8.0;
+            x = self.view_dropdown(ui, menu, Vec2::new(x, y), label, &chosen, &all) + 8.0;
         }
 
         x += 8.0;
@@ -481,6 +461,123 @@ impl Launcher {
         action
     }
 
+    /// A button that opens a menu. It stays the same size for any of the values
+    /// that it could have. Returns where its right is.
+    fn view_dropdown(
+        &mut self,
+        ui: &mut Ui,
+        menu: Menu,
+        left: Vec2,
+        label: &str,
+        chosen: &str,
+        all: &[String],
+    ) -> f32 {
+        let Vec2 { x, y } = left;
+        let widths = all.iter().map(|name| ui.width(name, SMALL));
+        let value_width = widths.fold(0.0, f32::max);
+        let label_width = ui.width(label, SMALL);
+        let width = label_width + value_width + 44.0;
+        let button = Rect::new(x, y - 16.0, width, 32.0);
+        let response = ui.button(button, button);
+        let open = self.menu.is_some_and(|(open, _)| open == menu);
+        let bright = open || response.hovered || response.pressed;
+        ui.fill(button, 8.0, TRACK);
+        ui.outline(button, 8.0, if bright { SEGMENT } else { BORDER });
+        ui.text(label, x + 10.0, y, Align::Left, label_width + 1.0, SMALL);
+        let style = Style {
+            colour: TEXT,
+            ..SMALL
+        };
+        let left = x + label_width + 18.0;
+        ui.text(chosen, left, y, Align::Left, value_width + 1.0, style);
+        let colour = if bright { TEXT } else { FAINT };
+        let style = Style::new(7.0, Weight::Regular, colour);
+        ui.text("▼", button.max.x - 10.0, y, Align::Right, 12.0, style);
+        if response.clicked {
+            self.menu = Some((menu, Vec2::new(x, y - 20.0)));
+        }
+        button.max.x
+    }
+
+    /// The second row of controls, for how the map is played.
+    fn view_changes(&mut self, ui: &mut Ui, area: Rect) -> Option<Action> {
+        let mut action = None;
+        let changes = self.saved.changes;
+        let y = area.min.y + CONTROL_ROWS[1];
+        let mut x = area.min.x + PADDING;
+
+        let mut on = changes.mods.iter();
+        let chosen = match (on.next(), on.count()) {
+            (None, _) => "None".to_owned(),
+            (Some(only), 0) => title(only),
+            (Some(_), others) => format!("{} on", others + 1),
+        };
+        let all = titles::<Mod>();
+        x = self.view_dropdown(ui, Menu::Mods, Vec2::new(x, y), "Mods", &chosen, &all) + 16.0;
+
+        let value_style = Style {
+            colour: TEXT,
+            ..SMALL
+        };
+        let (slowest, fastest) = (*SPEEDS.start(), *SPEEDS.end());
+        for (label, value) in [("Speed", changes.speed), ("Pitch", changes.pitch)] {
+            let label_width = ui.width(label, SMALL);
+            ui.text(label, x, y, Align::Left, label_width + 1.0, SMALL);
+            let left = x + label_width + 10.0;
+            let part = (value - slowest) / (fastest - slowest);
+            if let Some(part) = slider(ui, left, y, SLIDER_WIDTH, Some(part)) {
+                let value = value_at(part, slowest..fastest, 1.0);
+                let value = (value * 20.0).round() / 20.0;
+                let changed = match label {
+                    "Speed" => Changes {
+                        speed: value,
+                        ..changes
+                    },
+                    _ => Changes {
+                        pitch: value,
+                        ..changes
+                    },
+                };
+                // Changing it means planning the whole dance again.
+                if changed != changes {
+                    action = Some(Action::SetChanges(changed));
+                }
+            }
+            let left = left + SLIDER_WIDTH + 12.0;
+            let width = ui.width("0.00×", SMALL);
+            let value = format!("{value:.2}×");
+            ui.text(&value, left, y, Align::Left, width + 2.0, value_style);
+            x = left + width + 16.0;
+        }
+
+        let length_ms = self.selected.as_ref().map_or(0, |s| s.length_ms());
+        if length_ms <= SHORTEST_MS {
+            return action;
+        }
+        let end_ms = changes.end_ms.unwrap_or(length_ms).min(length_ms);
+        let time_width = ui.width("00:00", SMALL);
+        let right = area.max.x - PADDING;
+        let ends = [(x, Align::Left), (right, Align::Right)];
+        let is_cut = [changes.start_ms > 0, changes.end_ms.is_some()];
+        for (((x, align), ms), is_cut) in
+            ends.into_iter().zip([changes.start_ms, end_ms]).zip(is_cut)
+        {
+            let style = if is_cut { value_style } else { SMALL };
+            ui.text(&format_length(ms), x, y, align, time_width + 2.0, style);
+        }
+        let left = x + time_width + 12.0;
+        let width = right - time_width - 12.0 - left;
+        let parts = [changes.start_ms, end_ms].map(|ms| ms as f32 / length_ms as f32);
+        let dragged = &mut self.dragged_end;
+        if let Some((which, part)) = range_slider(ui, left, y, width, parts, dragged) {
+            let changed = with_end(changes, which, part, length_ms);
+            if changed != changes {
+                action = Some(Action::SetChanges(changed));
+            }
+        }
+        action
+    }
+
     /// Goes up from `corner`, which is its bottom left.
     fn view_menu(&mut self, ui: &mut Ui, menu: Menu, corner: Vec2) -> Option<Action> {
         let options = self.saved.dance;
@@ -491,8 +588,11 @@ impl Launcher {
             Menu::Cursor => choices(options.cursor, |cursor| {
                 Action::SetDance(Options { cursor, ..options })
             }),
+            Menu::Mods => mod_choices(self.saved.changes),
             Menu::Mode => choices(self.saved.mode, Action::SetMode),
         };
+        let widths = choices.iter().map(|choice| ui.width(&choice.title, SMALL));
+        let title_width = widths.fold(58.0, f32::max) + 16.0;
         let height = choices.len() as f32 * MENU_ROW_HEIGHT + 8.0;
         let area = Rect::new(corner.x, corner.y - height, MENU_WIDTH, height);
         ui.fill(area, 8.0, PANEL);
@@ -512,15 +612,20 @@ impl Launcher {
                 colour: TEXT,
                 ..SMALL
             };
-            ui.text(&choice.title, left, y, Align::Left, 72.0, style);
+            ui.text(&choice.title, left, y, Align::Left, title_width, style);
             let style = Style::new(11.0, Weight::Regular, MUTED);
-            let width = row.max.x - left - 82.0;
-            ui.text(&choice.help, left + 74.0, y, Align::Left, width, style);
+            let width = row.max.x - left - title_width - 8.0;
+            let left = left + title_width;
+            ui.text(&choice.help, left, y, Align::Left, width, style);
             if response.clicked {
                 action = Some(choice.action);
             }
         }
-        if ui.mouse.click.is_some() {
+        // More than one mod can be chosen, so that menu stays open.
+        let inside = |ends: [Vec2; 2]| ends.into_iter().any(|end| area.contains(end));
+        if let Some(ends) = ui.mouse.click
+            && !(menu == Menu::Mods && inside(ends))
+        {
             self.menu = None;
         }
         action
@@ -528,7 +633,7 @@ impl Launcher {
 
     fn view_controls(&mut self, ui: &mut Ui, area: Rect, seconds: f32) -> Option<Action> {
         let mut action = None;
-        let y = area.min.y + CONTROL_ROWS[1];
+        let y = area.min.y + CONTROL_ROWS[2];
         let mut x = area.min.x + PADDING;
 
         let file = match &self.saved.look {
@@ -660,24 +765,59 @@ struct Choice {
     action: Action,
 }
 
-fn choices<T: ValueEnum + PartialEq>(chosen: T, choose: impl Fn(T) -> Action) -> Vec<Choice> {
-    let all = T::value_variants().iter();
-    all.map(|option| {
+impl Choice {
+    fn new(option: impl ValueEnum, chosen: bool, action: Action) -> Self {
         let value = option.to_possible_value();
         let help = value.and_then(|value| value.get_help().map(ToString::to_string));
-        Choice {
-            title: title(option.clone()),
+        Self {
+            title: title(option),
             help: help.unwrap_or_default(),
-            chosen: *option == chosen,
-            action: choose(option.clone()),
+            chosen,
+            action,
         }
+    }
+}
+
+fn choices<T: ValueEnum + PartialEq>(chosen: T, choose: impl Fn(T) -> Action) -> Vec<Choice> {
+    let all = T::value_variants().iter();
+    all.map(|option| Choice::new(option.clone(), *option == chosen, choose(option.clone())))
+        .collect()
+}
+
+/// Each turns a mod on or off.
+fn mod_choices(changes: Changes) -> Vec<Choice> {
+    let all = Mod::value_variants().iter();
+    all.map(|&option| {
+        let mut mods = changes.mods;
+        mods.toggle(option);
+        let action = Action::SetChanges(Changes { mods, ..changes });
+        Choice::new(option, changes.mods.has(option), action)
     })
     .collect()
 }
 
+/// Moves the start (0) or end (1) to part of the way through a map.
+fn with_end(mut changes: Changes, which: usize, part: f32, length_ms: u32) -> Changes {
+    // It is easy to get back to the very start or end.
+    let ms = match part {
+        ..0.01 => 0,
+        0.99.. => length_ms,
+        _ => (part * length_ms as f32 / 100.0).round() as u32 * 100,
+    };
+    let last = length_ms.saturating_sub(SHORTEST_MS);
+    if which == 0 {
+        let end_ms = changes.end_ms.unwrap_or(length_ms);
+        changes.start_ms = ms.min(end_ms.saturating_sub(SHORTEST_MS)).min(last);
+    } else {
+        let ms = ms.max(changes.start_ms + SHORTEST_MS);
+        changes.end_ms = (ms < length_ms).then_some(ms);
+    }
+    changes
+}
+
 /// What an option is called, with a capital letter.
 fn title(option: impl ValueEnum) -> String {
-    let name = name(option);
+    let name = name(option).replace('-', " ");
     let mut letters = name.chars();
     let first = letters.next().map(|letter| letter.to_ascii_uppercase());
     first.into_iter().chain(letters).collect()
@@ -740,6 +880,21 @@ mod tests {
     fn lengths() {
         assert_eq!(format_length(0), "0:00");
         assert_eq!(format_length(125_999), "2:05");
+    }
+
+    #[test]
+    fn choosing_part_of_a_map() {
+        let whole = Changes::default();
+        let from_middle = with_end(whole, 0, 0.5, 60_000);
+        assert_eq!((from_middle.start_ms, from_middle.end_ms), (30_000, None));
+        // They can't pass each other.
+        let short = with_end(from_middle, 1, 0.2, 60_000);
+        assert_eq!((short.start_ms, short.end_ms), (30_000, Some(31_000)));
+        assert_eq!(with_end(short, 0, 0.9, 60_000).start_ms, 30_000);
+        assert_eq!(with_end(whole, 0, 1.0, 60_000).start_ms, 59_000);
+        // Back to all of it.
+        let whole_again = with_end(with_end(short, 0, 0.005, 60_000), 1, 0.995, 60_000);
+        assert_eq!(whole_again, whole);
     }
 
     #[test]

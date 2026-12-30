@@ -274,6 +274,10 @@ impl App {
         let mut attributes = Window::default_attributes()
             .with_title(title)
             .with_inner_size(size);
+        #[cfg(windows)]
+        {
+            attributes = with_icon(attributes, event_loop);
+        }
         if matches!(start, Start::Launcher(_)) {
             attributes = attributes.with_min_inner_size(LogicalSize::new(860, 480));
         }
@@ -516,6 +520,25 @@ impl ApplicationHandler<Message> for App {
             event => running.launcher_event(event),
         }
     }
+}
+
+/// Uses the program's own icon, which `build.rs` gives it.
+#[cfg(windows)]
+fn with_icon(
+    attributes: winit::window::WindowAttributes,
+    event_loop: &ActiveEventLoop,
+) -> winit::window::WindowAttributes {
+    use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
+    let monitor = event_loop.primary_monitor();
+    let scale = monitor.map_or(1.0, |monitor| monitor.scale_factor());
+    // If there isn't one then Windows has its own.
+    let icon = |size: u32| {
+        winit::window::Icon::from_resource(1, Some(LogicalSize::new(size, size).to_physical(scale)))
+            .ok()
+    };
+    attributes
+        .with_window_icon(icon(16))
+        .with_taskbar_icon(icon(32))
 }
 
 /// A window and what is needed to draw to it.

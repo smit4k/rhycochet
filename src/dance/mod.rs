@@ -129,6 +129,8 @@ impl Default for Options {
 
 #[cfg(test)]
 mod tests {
+    use std::f32::consts::{PI, TAU};
+
     use super::*;
     use crate::changes::{Changes, Mod};
 
@@ -266,6 +268,78 @@ mod tests {
             }
         }
         assert!(sharpest < 0.35, "{sharpest}");
+    }
+
+    /// How much a path turns in total between two times.
+    fn turning(path: &Path, from_ms: u32, to_ms: u32) -> f32 {
+        let positions = (from_ms..=to_ms).map(|ms| path.position(f64::from(ms)));
+        let positions: Vec<_> = positions.collect();
+        let steps: Vec<_> = positions.windows(2).map(|p| p[1] - p[0]).collect();
+        let turns = steps.windows(2).map(|s| s[0].angle_to(s[1]).abs());
+        turns.sum()
+    }
+
+    #[test]
+    fn spline_follows_streams_without_zigzagging() {
+        // Close together, around half a circle.
+        let notes: Vec<_> = (0..=20)
+            .map(|i| {
+                let position = Vec2::from_angle(i as f32 / 20.0 * PI);
+                note(1000 + i * 40, position.x, position.y)
+            })
+            .collect();
+        let path = plan(Style::Spline, &notes, 1800.0);
+        let turned = turning(&path, 1200, 1600);
+        assert!((turned - PI / 2.0).abs() < 0.1, "{turned}");
+    }
+
+    #[test]
+    fn spline_is_round_in_streams_around_the_grid() {
+        let cells = [
+            (-1.0, -1.0),
+            (0.0, -1.0),
+            (1.0, -1.0),
+            (1.0, 0.0),
+            (1.0, 1.0),
+            (0.0, 1.0),
+            (-1.0, 1.0),
+            (-1.0, 0.0),
+        ];
+        // Each cell once, then twice in the same time.
+        for repeats in [1, 2] {
+            let notes: Vec<_> = (0..24 * repeats)
+                .map(|i| {
+                    let (x, y) = cells[i / repeats % cells.len()];
+                    note(1000 + (i * 80 / repeats) as u32, x, y)
+                })
+                .collect();
+            let path = plan(Style::Spline, &notes, 2880.0);
+            // Swaying in and out, or making small loops, would add to the one
+            // turn that it takes to go around.
+            let turned = turning(&path, 1660, 2300);
+            assert!((turned - TAU).abs() < 0.2, "{turned} with {repeats}");
+            for note in &notes {
+                let missed_by = path.position(note.time_ms.into()) - note.position;
+                assert!(missed_by.abs().max_element() < 0.57, "{note:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn spline_hits_repeated_notes_around_pauses() {
+        let notes = [
+            note(1000, 1.0, 0.0),
+            note(1100, 0.0, 0.0),
+            note(1200, 0.0, 0.0),
+            note(3000, 1.0, 1.0),
+            note(3100, 1.0, 1.0),
+            note(3400, 0.0, 1.0),
+        ];
+        let path = plan(Style::Spline, &notes, 3400.0);
+        for note in notes {
+            let missed_by = path.position(note.time_ms.into()) - note.position;
+            assert!(missed_by.abs().max_element() < 0.57, "{note:?}");
+        }
     }
 
     #[test]

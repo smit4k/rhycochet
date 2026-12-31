@@ -21,7 +21,7 @@ const TOGETHER_DISTANCE: f32 = 1.0;
 
 /// Anything longer than this between notes is a pause, which is filled with
 /// bouncing off the borders.
-const PAUSE_MS: f64 = 600.0;
+pub const PAUSE_MS: f64 = 600.0;
 /// In pixels per millisecond.
 const PAUSE_SPEED: f32 = 1.1;
 

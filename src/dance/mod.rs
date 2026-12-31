@@ -4,6 +4,7 @@
 mod movers;
 mod path;
 mod spline;
+mod streams;
 
 use clap::ValueEnum;
 use glam::Vec2;
@@ -66,12 +67,12 @@ impl Style {
 
     fn curves(self, points: &[path::Waypoint]) -> Vec<path::Curve> {
         match self {
-            Self::Spline => spline::spline(points),
-            Self::Flower => movers::flower(points),
-            Self::Momentum => movers::momentum(points),
-            Self::Bezier => movers::bezier(points),
-            Self::Circular => movers::circular(points),
-            Self::Aggressive => movers::aggressive(points),
+            Self::Spline => streams::smooth(points, true, spline::spline),
+            Self::Flower => streams::smooth(points, false, movers::flower),
+            Self::Momentum => streams::smooth(points, false, movers::momentum),
+            Self::Bezier => streams::smooth(points, false, movers::bezier),
+            Self::Circular => streams::smooth(points, false, movers::circular),
+            Self::Aggressive => streams::smooth(points, false, movers::aggressive),
             Self::Axis => movers::axis(points),
             Self::Pippi => movers::pippi(points),
             Self::Exgon => movers::exgon(points),
@@ -291,6 +292,65 @@ mod tests {
         let path = plan(Style::Spline, &notes, 1800.0);
         let turned = turning(&path, 1200, 1600);
         assert!((turned - PI / 2.0).abs() < 0.1, "{turned}");
+    }
+
+    /// Those that are made of smooth curves.
+    const CURVED: [Style; 5] = [
+        Style::Flower,
+        Style::Momentum,
+        Style::Bezier,
+        Style::Circular,
+        Style::Aggressive,
+    ];
+
+    #[test]
+    fn curved_styles_follow_close_streams_without_zigzagging() {
+        // Around half a circle, after a jump.
+        let mut notes = vec![note(600, -1.0, -1.0), note(800, 0.0, -1.0)];
+        notes.extend((0..=20).map(|i| {
+            let position = Vec2::from_angle(i as f32 / 20.0 * PI);
+            note(1000 + i * 40, position.x, position.y)
+        }));
+        notes.push(note(2000, 1.0, -1.0));
+        for style in CURVED {
+            let path = plan(style, &notes, 2000.0);
+            let turned = turning(&path, 1200, 1600);
+            assert!((turned - PI / 2.0).abs() < 0.1, "{style:?}: {turned}");
+            // It doesn't suddenly turn on the way in or out either.
+            for time_ms in [1000.0, 1800.0] {
+                let [a, b, c] = [-0.5, 0.0, 0.5].map(|step| path.position(time_ms + step));
+                let turned = (b - a).angle_to(c - b).abs();
+                assert!(turned < 0.2, "{style:?} at {time_ms}: {turned}");
+            }
+        }
+    }
+
+    #[test]
+    fn curved_styles_dont_stop_for_repeated_notes_in_streams() {
+        let cells = [(-1.0, 0.0), (0.0, 0.0), (1.0, 0.0), (1.0, -1.0)];
+        let more = [(0.0, -1.0), (-1.0, -1.0)];
+        let cells: Vec<_> = cells.into_iter().chain(more).collect();
+        let notes: Vec<_> = (0..48)
+            .map(|i| {
+                let (x, y) = cells[i / 2 % cells.len()];
+                note(1000 + i as u32 * 40, x, y)
+            })
+            .collect();
+        for style in CURVED {
+            let path = plan(style, &notes, 2880.0);
+            for time_ms in 1400..2400 {
+                let [from, to] = [0.0, 5.0].map(|step| path.position(f64::from(time_ms) + step));
+                // A cell takes 80 ms.
+                assert!(from.distance(to) > 0.01, "{style:?} stops at {time_ms}");
+            }
+            for note in &notes {
+                let missed_by = path.position(note.time_ms.into()) - note.position;
+                assert!(
+                    missed_by.abs().max_element() < 0.57,
+                    "{style:?} at {note:?}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -112,6 +112,32 @@ pub enum Shape {
     Flicker { from: Vec2, to: Vec2, every_ms: f64 },
 }
 
+impl Shape {
+    /// The control points of a cubic Bézier curve that is nearly the same, or of
+    /// a straight line for those that aren't smooth.
+    pub fn points(self) -> [Vec2; 4] {
+        match self {
+            Self::Cubic(points) => points,
+            Self::HalfCircle {
+                centre,
+                start,
+                clockwise,
+            } => {
+                let side = if clockwise { 1.0 } else { -1.0 };
+                let out = start.perp() * side * 4.0 / 3.0;
+                let (from, to) = (centre + start, centre - start);
+                [from, from + out, to + out, to]
+            }
+            Self::Line { from, to }
+            | Self::Corner { from, to }
+            | Self::Orbit { from, to, .. }
+            | Self::Flicker { from, to, .. } => {
+                [from, from.lerp(to, 1.0 / 3.0), from.lerp(to, 2.0 / 3.0), to]
+            }
+        }
+    }
+}
+
 impl Curve {
     pub fn between(from: &Waypoint, to: &Waypoint, shape: Shape) -> Self {
         Self {
@@ -121,7 +147,8 @@ impl Curve {
         }
     }
 
-    fn position(&self, time_ms: f64) -> Vec2 {
+    /// Where it is, in pixels.
+    pub fn position(&self, time_ms: f64) -> Vec2 {
         let length_ms = self.end_ms - self.start_ms;
         let elapsed_ms = (time_ms - self.start_ms).clamp(0.0, length_ms);
         let t = (elapsed_ms / length_ms) as f32;

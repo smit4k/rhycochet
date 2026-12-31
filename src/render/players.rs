@@ -9,7 +9,8 @@ use super::glow;
 use super::stage::{Frame, Image, Plane, Writer};
 use crate::changes::{Mod, Mods};
 use crate::dance::Options;
-use crate::knockout::{Player, standings};
+use crate::judge::Tally;
+use crate::knockout::{Player, Ranking, standings};
 
 /// How long a cursor takes to go away.
 const LEAVE_MS: f64 = 400.0;
@@ -17,7 +18,7 @@ const LEAVE_MS: f64 = 400.0;
 const NAME_MS: f64 = 1200.0;
 /// How long it takes to move to another row.
 const MOVE_MS: f64 = 300.0;
-/// How long it takes to count up to a new score.
+/// How long it takes to count to a new score, or number of points.
 const COUNT_MS: f64 = 200.0;
 
 /// The radius of cursors with everyone in, and with one player left. These and
@@ -139,11 +140,12 @@ pub fn add_list(
     plane: &Plane,
     half_width: f32,
     players: &[Player],
+    ranking: Ranking,
     time_ms: f64,
 ) {
     let size = TEXT_SIZE;
     let top = ROW_HEIGHT * players.len() as f32 / 2.0;
-    let places = places(players, time_ms);
+    let places = places(players, ranking, time_ms);
     let edge = half_width - MARGIN * size;
     for (i, (player, place)) in players.iter().zip(places).enumerate() {
         let own_colour = colour(i, players.len());
@@ -179,9 +181,16 @@ pub fn add_list(
         let combo = format!("{}x", tally.combo);
         let position = from_right(COMBO_RIGHT);
         write(frame, writer, plane, &combo, position, 1.0, size, white);
-        let score = with_commas(counting_score(player, time_ms));
+        // The accuracy is there already, and maps without a rating have no RP.
+        let worth = match ranking {
+            Ranking::Rp if player.stars > 0.0 => {
+                let points = counting(player, time_ms, |tally| player.points(tally));
+                format!("{} RP", with_commas(points))
+            }
+            _ => with_commas(counting(player, time_ms, |tally| tally.score)),
+        };
         let position = from_right(0.0);
-        write(frame, writer, plane, &score, position, 1.0, size, white);
+        write(frame, writer, plane, &worth, position, 1.0, size, white);
     }
 }
 
@@ -208,19 +217,19 @@ fn describe(mods: Mods, speed: f32) -> String {
     }
 }
 
-/// The score, which takes a moment to go up.
-fn counting_score(player: &Player, time_ms: f64) -> u64 {
+/// Something like the score, which takes a moment to change.
+fn counting(player: &Player, time_ms: f64, number: impl Fn(&Tally) -> u64) -> u64 {
     const SAMPLES: u32 = 12;
-    let score = |i: u32| {
+    let number = |i: u32| {
         let ago_ms = f64::from(i) / f64::from(SAMPLES) * COUNT_MS;
-        player.tally(time_ms - ago_ms).score
+        number(&player.tally(time_ms - ago_ms))
     };
-    let now = score(0);
+    let now = number(0);
     // It has to get there even if this isn't exact.
-    if score(SAMPLES) == now {
+    if number(SAMPLES) == now {
         return now;
     }
-    (0..SAMPLES).map(score).sum::<u64>() / u64::from(SAMPLES)
+    (0..SAMPLES).map(number).sum::<u64>() / u64::from(SAMPLES)
 }
 
 pub(super) fn with_commas(number: u64) -> String {
@@ -236,7 +245,7 @@ pub(super) fn with_commas(number: u64) -> String {
 }
 
 /// Which row each player is in, which is in between two while they are moving.
-fn places(players: &[Player], time_ms: f64) -> Vec<f32> {
+fn places(players: &[Player], ranking: Ranking, time_ms: f64) -> Vec<f32> {
     const SAMPLES: usize = 16;
     let mut places = vec![0.0; players.len()];
     let mut total = 0.0;
@@ -246,7 +255,8 @@ fn places(players: &[Player], time_ms: f64) -> Vec<f32> {
         let weight = part * (1.0 - part);
         total += weight;
         let then_ms = time_ms - f64::from(part) * MOVE_MS;
-        for (place, player) in standings(players, then_ms).into_iter().enumerate() {
+        let order = standings(players, ranking, then_ms);
+        for (place, player) in order.into_iter().enumerate() {
             places[player] += place as f32 * weight;
         }
     }
@@ -264,6 +274,7 @@ mod tests {
             name: String::new(),
             mods: Mods::default(),
             speed: 1.0,
+            stars: 5.0,
             results: Results::new(vec![outcome]),
             failed_ms: None,
             out_ms: None,
@@ -273,11 +284,11 @@ mod tests {
     #[test]
     fn players_move_smoothly_and_leave() {
         let mut players = [player(Outcome::Missed(1000.0)), player(Outcome::Hit(950.0))];
-        knock_out(&mut players, Rule::Miss);
-        assert_eq!(places(&players, 999.0), [0.0, 1.0]);
-        let middle = places(&players, 1150.0);
+        knock_out(&mut players, Rule::MaxCombo);
+        assert_eq!(places(&players, Ranking::Rp, 999.0), [0.0, 1.0]);
+        let middle = places(&players, Ranking::Rp, 1150.0);
         assert!((middle[0] - 0.5).abs() < 0.05 && (middle[1] - 0.5).abs() < 0.05);
-        let done = places(&players, 1300.0);
+        let done = places(&players, Ranking::Rp, 1300.0);
         assert!((done[0] - 1.0).abs() < 1e-5 && done[1].abs() < 1e-5);
 
         let at = |time_ms| presence(&players[0], time_ms);
@@ -308,9 +319,10 @@ mod tests {
     #[test]
     fn scores_count_up() {
         let player = player(Outcome::Hit(1000.0));
-        assert_eq!(counting_score(&player, 999.0), 0);
-        assert!((1..100).contains(&counting_score(&player, 1100.0)));
-        assert_eq!(counting_score(&player, 1200.0), 100);
+        let counting_score = |time_ms| counting(&player, time_ms, |tally| tally.score);
+        assert_eq!(counting_score(999.0), 0);
+        assert!((1..100).contains(&counting_score(1100.0)));
+        assert_eq!(counting_score(1200.0), 100);
         let texts = [0, 999, 1000, 26_245_000].map(with_commas);
         assert_eq!(texts, ["0", "999", "1,000", "26,245,000"]);
     }

@@ -15,7 +15,7 @@ use crate::changes::{Changes, Mod};
 use crate::dance::{self, Mover, START_MS};
 use crate::game::{Fit, Placement, Profile, Rays, Trail};
 use crate::judge::{Cue, Grade, Results, Ring, Tally, points};
-use crate::knockout::{Player, Rule, knock_out};
+use crate::knockout::{Player, Ranking, Rule, knock_out};
 use crate::map::Note;
 use crate::replay::Replay;
 
@@ -92,6 +92,7 @@ pub struct Performance {
     /// To follow instead of dancing. More than one is a knockout.
     pub replays: Vec<Arc<Replay>>,
     pub rule: Rule,
+    pub ranking: Ranking,
 }
 
 /// Everything about a map and the player's settings that affects how it looks.
@@ -441,7 +442,11 @@ const HEALTH_BAR: BarShape = BarShape {
 /// Works out how everyone in the replays does, and says if any of them don't
 /// seem to be for this version of the map, which is when some of their hits
 /// aren't on any note.
-fn watch(performance: &Performance, notes: &[Note]) -> (Vec<Player>, Option<String>) {
+fn watch(
+    performance: &Performance,
+    notes: &[Note],
+    star_rating: f64,
+) -> (Vec<Player>, Option<String>) {
     let changes = &performance.changes;
     let replays = &performance.replays;
     let mut unmatched = Vec::new();
@@ -458,6 +463,7 @@ fn watch(performance: &Performance, notes: &[Note]) -> (Vec<Player>, Option<Stri
             name,
             mods: replay.mods,
             speed: replay.speed,
+            stars: star_rating * f64::from(replay.speed),
             results,
             failed_ms: replay.failed_ms.map(|_| end_ms),
             out_ms: None,
@@ -486,7 +492,7 @@ impl Stage {
         let changes = performance.changes;
         let last_note_ms = |notes: &[Note]| notes.last().map_or(0.0, |n| f64::from(n.time_ms));
         let song_length_ms = song_length_ms.max(last_note_ms(notes));
-        let (players, mismatch) = watch(&performance, notes);
+        let (players, mismatch) = watch(&performance, notes, star_rating);
         let (notes, skipped) = changes.notes(notes);
         let after_last_ms = last_note_ms(&notes) + AFTER_LAST_NOTE_MS;
         let mut length_ms = changes.played_ms(song_length_ms).max(after_last_ms);
@@ -768,8 +774,15 @@ impl Stage {
             }
         }
         let half_width = half_height * view.width / view.height;
-        let players = &self.players;
-        add_list(frame, &mut writer, &screen, half_width, players, time_ms);
+        add_list(
+            frame,
+            &mut writer,
+            &screen,
+            half_width,
+            &self.players,
+            self.performance.ranking,
+            time_ms,
+        );
         frame.over = std::mem::replace(&mut frame.draws, before);
     }
 

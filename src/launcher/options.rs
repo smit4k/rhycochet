@@ -11,7 +11,7 @@ use super::widgets::{
 use super::{Action, Launcher, Look, Menu, Pick, Watching};
 use crate::changes::{Changes, Mod, Mods, SPEEDS};
 use crate::dance::{Cursor, MAX_CURSORS, Options};
-use crate::knockout::Rule;
+use crate::knockout::{Ranking, Rule};
 use crate::render::player_colour;
 use crate::ui::theme::{BORDER, FAINT, HOVER, MUTED, PANEL, SEGMENT, TEXT};
 use crate::ui::{Align, Rect, Style, Ui, Weight};
@@ -230,7 +230,7 @@ impl Launcher {
         let step = REPLAY_HEIGHT + REPLAY_SPACING;
         let content_height = rows.len() as f32 * step - REPLAY_SPACING;
         // The rest of the panel should fit below it if that is possible.
-        const REST: f32 = 575.0;
+        const REST: f32 = 575.0 + ROW_HEIGHT;
         let list_height = (height - REST)
             .max(MIN_REPLAYS * step - REPLAY_SPACING)
             .min(content_height);
@@ -259,10 +259,13 @@ impl Launcher {
         ui.clip = previous;
 
         if is_knockout {
-            let is_on = self.saved.rule == Rule::Miss;
-            let other = if is_on { Rule::Never } else { Rule::Miss };
             column.y += 4.0;
-            if view_switch(ui, column, "One miss and you're out", is_on) {
+            if let Some(ranking) = view_ranking(ui, column, self.saved.ranking) {
+                action = Some(Action::SetRanking(ranking));
+            }
+            let is_on = self.saved.rule == Rule::MaxCombo;
+            if view_switch(ui, column, "Lose max combo and you're out", is_on) {
+                let other = if is_on { Rule::Never } else { Rule::MaxCombo };
                 action = Some(Action::SetRule(other));
             }
         } else {
@@ -443,6 +446,24 @@ fn view_count(ui: &mut Ui, column: &mut Column, name: &'static str, count: usize
     let names: Vec<_> = names.iter().map(String::as_str).collect();
     let clicked = segments(ui, name, area, &names, Some(count - 1))?;
     (clicked + 1 != count).then_some(clicked + 1)
+}
+
+/// For what decides who is doing best in a knockout.
+fn view_ranking(ui: &mut Ui, column: &mut Column, ranking: Ranking) -> Option<Ranking> {
+    let area = control(ui, column, "Rank by", MUTED);
+    let all = Ranking::value_variants();
+    // There isn't room for the whole of every name.
+    let names: Vec<_> = all
+        .iter()
+        .map(|option| match option {
+            Ranking::Rp => "RP",
+            Ranking::Accuracy => "Acc",
+            Ranking::Score => "Score",
+        })
+        .collect();
+    let chosen = all.iter().position(|&option| option == ranking);
+    let clicked = all[segments(ui, "ranking", area, &names, chosen)?];
+    (clicked != ranking).then_some(clicked)
 }
 
 /// Returns whether to turn it on or off.

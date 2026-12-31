@@ -25,7 +25,7 @@ use crate::dance::{Options, Style};
 use crate::discord::Status;
 use crate::game::{Game, GameFiles, Profile};
 use crate::judge::Cue;
-use crate::knockout::{MAX_PLAYERS, Rule};
+use crate::knockout::{MAX_PLAYERS, Ranking, Rule};
 use crate::library::{self, Entry};
 use crate::map::Map;
 use crate::record::{self, Job, Recording};
@@ -151,6 +151,7 @@ enum Action {
     /// Adds a replay to those being shown, or takes it away.
     ToggleReplay(Watching),
     SetRule(Rule),
+    SetRanking(Ranking),
     SetChanges(Changes),
     SetSettings(Settings),
     RemoveMapsFolder,
@@ -542,6 +543,7 @@ impl Launcher {
                         changes: self.changes(),
                         replays: self.replays(),
                         rule: self.saved.rule,
+                        ranking: self.saved.ranking,
                     },
                 );
                 stage.show_hud = self.saved.show_hud;
@@ -1167,6 +1169,11 @@ impl Launcher {
             Some(Action::ToggleReplay(watching)) => self.toggle_replay(watching),
             Some(Action::SetRule(rule)) => {
                 self.saved.rule = rule;
+                self.saved.save();
+                self.update_stage()
+            }
+            Some(Action::SetRanking(ranking)) => {
+                self.saved.ranking = ranking;
                 self.saved.save();
                 self.update_stage()
             }

@@ -11,7 +11,7 @@ use rhycochet::changes::{Changes, Mod, SPEEDS};
 use rhycochet::dance::{Cursor, MAX_CURSORS, Options, Style};
 use rhycochet::game::{Game, Profile};
 use rhycochet::gpu::Gpu;
-use rhycochet::knockout::{MAX_PLAYERS, Rule};
+use rhycochet::knockout::{MAX_PLAYERS, Ranking, Rule};
 use rhycochet::map::Map;
 use rhycochet::record::{self, Recording};
 use rhycochet::render::{Performance, Scene, Stage};
@@ -90,6 +90,9 @@ struct What {
     /// When players in a knockout are out, other than when they fail
     #[arg(long, value_enum, default_value_t, requires = "replays")]
     out_after: Rule,
+    /// What decides who is doing best in a knockout
+    #[arg(long, value_enum, default_value_t, requires = "replays")]
+    rank_by: Ranking,
 }
 
 impl What {
@@ -133,6 +136,7 @@ impl What {
             changes: Replay::shared_changes(&replays, part),
             replays,
             rule: self.out_after,
+            ranking: self.rank_by,
         };
         Ok((Map::load(&path)?, performance))
     }

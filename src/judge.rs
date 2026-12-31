@@ -262,6 +262,19 @@ impl Results {
         self.tallies.last().map(|(time_ms, _)| *time_ms)
     }
 
+    /// When the longest combo of all was lost, which is never if it lasted until
+    /// the end. It is the first one if there are several.
+    pub fn longest_combo_lost_ms(&self) -> Option<f64> {
+        let combos = || {
+            let after = self.tallies.iter().map(|(_, tally)| tally.combo);
+            std::iter::once(Tally::START.combo).chain(after)
+        };
+        let longest = combos().max()?;
+        let reached = combos().position(|combo| combo == longest)?;
+        // There is one more combo than there are tallies, so this is the next.
+        self.tallies.get(reached).map(|(time_ms, _)| *time_ms)
+    }
+
     /// What there is to hear. Misses only make a sound if there was at least
     /// this much of a combo to lose. Several at the same moment sound like one.
     pub fn cues(&self, miss_combo: usize) -> Vec<Cue> {
@@ -412,6 +425,23 @@ mod tests {
         let cues = results.cues(2);
         let cues: Vec<_> = cues.iter().map(|cue| (cue.time_ms, cue.is_hit)).collect();
         assert_eq!(cues, [(20.0, true), (30.0, false), (40.0, true)]);
+    }
+
+    #[test]
+    fn the_longest_combo_can_be_lost() {
+        let lost_ms = |notes: &str| {
+            let outcomes = notes.chars().enumerate().map(|(i, note)| match note {
+                'h' => Outcome::Hit(i as f64),
+                _ => Outcome::Missed(i as f64),
+            });
+            Results::new(outcomes.collect()).longest_combo_lost_ms()
+        };
+        assert_eq!(lost_ms("hmhhhmhh"), Some(5.0));
+        assert_eq!(lost_ms("hhmhhm"), Some(2.0));
+        assert_eq!(lost_ms("hhmhhh"), None);
+        assert_eq!(lost_ms("hhh"), None);
+        assert_eq!(lost_ms("mm"), Some(0.0));
+        assert_eq!(lost_ms(""), None);
     }
 
     #[test]

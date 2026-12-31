@@ -629,7 +629,11 @@ pub fn create_texture(
 }
 
 /// Also makes smaller copies, for when it is drawn at a smaller size.
-fn upload_image(device: &wgpu::Device, queue: &wgpu::Queue, mut image: RgbaImage) -> wgpu::Texture {
+pub fn upload_image(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    mut image: RgbaImage,
+) -> wgpu::Texture {
     let (width, height) = image.dimensions();
     let levels = width.max(height).ilog2() + 1;
     let texture = create_texture(device, [width, height], levels);

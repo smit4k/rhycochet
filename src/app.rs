@@ -306,9 +306,10 @@ impl App {
             return Ok(()); // already open
         };
         let (title, size) = match &start {
-            Start::Launcher(..) => (TITLE, LogicalSize::new(1080, 680)),
-            Start::Play(play) => (&*play.title, LogicalSize::new(1280, 720)),
+            Start::Launcher(..) => (TITLE, LogicalSize::new(1280.0, 760.0)),
+            Start::Play(play) => (&*play.title, LogicalSize::new(1280.0, 720.0)),
         };
+        let size = fit_screen(event_loop, size);
         let mut attributes = Window::default_attributes()
             .with_title(title)
             .with_inner_size(size);
@@ -318,7 +319,7 @@ impl App {
             attributes = with_icon(attributes, event_loop).with_visible(false);
         }
         if matches!(start, Start::Launcher(..)) {
-            attributes = attributes.with_min_inner_size(LogicalSize::new(1066, 480));
+            attributes = attributes.with_min_inner_size(LogicalSize::new(900, 480));
         }
         if let Start::Play(play) = &start
             && play.settings.graphics.fullscreen
@@ -331,7 +332,7 @@ impl App {
         #[cfg(windows)]
         crate::splash::show(&window);
         let mut display = pollster::block_on(Display::new(event_loop, window))?;
-        let ui = Ui::new(&display.gpu.device, display.gpu.format)?;
+        let ui = Ui::new(&display.gpu.device, &display.gpu.queue, display.gpu.format)?;
         let running = match start {
             Start::Launcher(map, preloaded) => {
                 let preloaded = preloaded.join();
@@ -610,6 +611,19 @@ impl ApplicationHandler<Message> for App {
 }
 
 /// Uses the program's own icon, which `build.rs` gives it.
+/// Makes a window smaller if there wouldn't be room for it on the screen.
+fn fit_screen(event_loop: &ActiveEventLoop, size: LogicalSize<f64>) -> LogicalSize<f64> {
+    let Some(screen) = event_loop.primary_monitor() else {
+        return size;
+    };
+    let room = screen.size().to_logical::<f64>(screen.scale_factor());
+    // Leaves some space for the taskbar and title bar.
+    LogicalSize::new(
+        size.width.min(room.width * 0.95),
+        size.height.min(room.height * 0.86),
+    )
+}
+
 #[cfg(windows)]
 fn with_icon(
     attributes: winit::window::WindowAttributes,

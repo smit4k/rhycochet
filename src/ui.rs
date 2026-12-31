@@ -1,12 +1,15 @@
 //! A small toolkit for the launcher. Everything is laid out and drawn again
 //! each frame. Distances are in logical pixels, from the top left.
 
+use std::collections::HashMap;
+use std::time::Instant;
+
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use glam::{Vec2, Vec4};
 use memmap2::Mmap;
 
-use crate::render::renderer::{DynamicBuffer, create_texture, upload_glyphs};
+use crate::render::renderer::{DynamicBuffer, create_texture, upload_glyphs, upload_image};
 use crate::render::text::{ATLAS_SIZE, Alignment, FontData, Typesetter};
 
 pub const REGULAR_FONT: &[u8] = include_bytes!("../assets/fonts/Geist-Regular.otf");
@@ -15,16 +18,18 @@ pub const REGULAR_FONT: &[u8] = include_bytes!("../assets/fonts/Geist-Regular.ot
 pub mod theme {
     use glam::Vec4;
 
-    pub const BACKGROUND: Vec4 = rgb(0x0b0b0c);
-    pub const PANEL: Vec4 = rgb(0x101012);
-    pub const BORDER: Vec4 = rgb(0x1d1d20);
+    pub const BACKGROUND: Vec4 = rgb(0x0b0b0d);
+    pub const PANEL: Vec4 = rgb(0x101013);
+    pub const BORDER: Vec4 = rgb(0x1e1e22);
     pub const HOVER: Vec4 = white(0.04);
     /// Behind a few options to choose from, and the light behind the chosen one.
-    pub const TRACK: Vec4 = rgb(0x060607);
-    pub const SEGMENT: Vec4 = rgb(0x232326);
-    pub const TEXT: Vec4 = rgb(0xe8e8ea);
-    pub const MUTED: Vec4 = rgb(0x85858d);
-    pub const FAINT: Vec4 = rgb(0x5c5c64);
+    pub const TRACK: Vec4 = rgb(0x070708);
+    pub const SEGMENT: Vec4 = rgb(0x26262b);
+    /// Buttons that aren't under the mouse.
+    pub const RAISED: Vec4 = rgb(0x1a1a1e);
+    pub const TEXT: Vec4 = rgb(0xececee);
+    pub const MUTED: Vec4 = rgb(0x9a9aa3);
+    pub const FAINT: Vec4 = rgb(0x676770);
     pub const RED: Vec4 = rgb(0xef6b6b);
 
     /// The game's colour for a difficulty from 1 to 5. They are from Sound Space
@@ -88,6 +93,11 @@ pub struct Rect {
 }
 
 impl Rect {
+    pub const EVERYWHERE: Self = Self {
+        min: Vec2::NEG_INFINITY,
+        max: Vec2::INFINITY,
+    };
+
     pub fn new(x: f32, y: f32, width: f32, height: f32) -> Self {
         let min = Vec2::new(x, y);
         Self {
@@ -146,15 +156,34 @@ struct Vertex {
     shape: [f32; 4],
 }
 
+/// Something that moves, and which one of them it is if there are several.
+pub type Id = (&'static str, usize);
+
+struct Eased {
+    value: f32,
+    /// Whether it was needed in this frame.
+    used: bool,
+}
+
 pub struct Ui {
     pub mouse: Mouse,
+    /// Nothing outside of this is drawn, or can be clicked.
+    pub clip: Rect,
+    /// How visible everything that is drawn is.
+    pub opacity: f32,
     /// Whether something that can be clicked is under the mouse.
     pub over_button: bool,
+    /// When this frame began, and how long after the last one that was.
+    began: Instant,
+    seconds: f32,
+    eased: HashMap<Id, Eased>,
     typesetter: Typesetter,
     scale: f32,
     vertices: Vec<Vertex>,
     /// Where the picture is, if there is one. It is drawn below all else.
     picture: Option<Rect>,
+    /// Which vertex the logo starts from, if it is shown.
+    logo_start: Option<u32>,
 
     pipeline: wgpu::RenderPipeline,
     image_layout: wgpu::BindGroupLayout,
@@ -163,11 +192,16 @@ pub struct Ui {
     screen_bind_group: wgpu::BindGroup,
     glyphs: wgpu::Texture,
     glyphs_bind_group: wgpu::BindGroup,
+    logo_bind_group: wgpu::BindGroup,
     buffer: DynamicBuffer,
 }
 
 impl Ui {
-    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Result<Self> {
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+    ) -> Result<Self> {
         let screen_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("screen size"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -243,6 +277,7 @@ impl Ui {
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
         let screen_size = device.create_buffer(&wgpu::BufferDescriptor {
@@ -252,6 +287,8 @@ impl Ui {
             mapped_at_creation: false,
         });
         let glyphs = create_texture(device, [ATLAS_SIZE; 2], 1);
+        let logo = image::load_from_memory(include_bytes!("../assets/logo/rhycochet-64.png"))?;
+        let logo = upload_image(device, queue, logo.into_rgba8());
         // In the order of `Weight`.
         let fonts: [&'static [u8]; 3] = [
             REGULAR_FONT,
@@ -261,11 +298,17 @@ impl Ui {
         let fonts = fonts.map(|font| Box::new(font) as FontData).into();
         Ok(Self {
             mouse: Mouse::default(),
+            clip: Rect::EVERYWHERE,
+            opacity: 1.0,
             over_button: false,
+            began: Instant::now(),
+            seconds: 0.0,
+            eased: HashMap::new(),
             typesetter: Typesetter::new(fonts, system_fonts())?,
             scale: 1.0,
             vertices: Vec::new(),
             picture: None,
+            logo_start: None,
             screen_bind_group: device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("screen size"),
                 layout: &screen_layout,
@@ -275,6 +318,7 @@ impl Ui {
                 }],
             }),
             glyphs_bind_group: bind_image(device, &image_layout, &sampler, &glyphs),
+            logo_bind_group: bind_image(device, &image_layout, &sampler, &logo),
             pipeline,
             image_layout,
             sampler,
@@ -293,13 +337,38 @@ impl Ui {
         }
         self.vertices.clear();
         self.picture = None;
+        self.logo_start = None;
+        self.clip = Rect::EVERYWHERE;
+        self.opacity = 1.0;
         self.over_button = false;
+        self.seconds = self.began.elapsed().as_secs_f32();
+        self.began = Instant::now();
+        self.eased
+            .retain(|_, eased| std::mem::take(&mut eased.used));
     }
 
-    /// Makes an area clickable. Only the part of it in `visible` counts.
-    pub fn button(&mut self, area: Rect, visible: Rect) -> Response {
+    /// Follows `target` smoothly, starting from there if it wasn't needed in the
+    /// last frame.
+    pub fn ease(&mut self, id: Id, target: f32) -> f32 {
+        self.ease_from(id, target, target)
+    }
+
+    /// The same, but it starts from somewhere else.
+    pub fn ease_from(&mut self, id: Id, start: f32, target: f32) -> f32 {
+        let eased = self.eased.entry(id).or_insert(Eased {
+            value: start,
+            used: true,
+        });
+        eased.used = true;
+        approach(&mut eased.value, target, self.seconds);
+        eased.value
+    }
+
+    /// Makes an area clickable.
+    pub fn button(&mut self, area: Rect) -> Response {
+        let clip = self.clip;
         let inside = |point: Option<Vec2>| {
-            point.is_some_and(|point| area.contains(point) && visible.contains(point))
+            point.is_some_and(|point| area.contains(point) && clip.contains(point))
         };
         let hovered = inside(self.mouse.position);
         self.over_button |= hovered;
@@ -340,7 +409,16 @@ impl Ui {
     }
 
     fn quad(&mut self, min: Vec2, max: Vec2, uv: [Vec2; 2], colour: Vec4, shape: [f32; 4]) {
-        let [a, b] = uv;
+        // Only the part of it that is inside is drawn.
+        let [from, to] = [self.clip.min, self.clip.max].map(|v| (v * self.scale).round());
+        let [from, to] = [from.max(min), to.min(max)];
+        if from.cmpge(to).any() {
+            return;
+        }
+        let uv_at = |point: Vec2| uv[0] + (uv[1] - uv[0]) * (point - min) / (max - min);
+        let [a, b] = [from, to].map(uv_at);
+        let (min, max) = (from, to);
+        let colour = colour.with_w(colour.w * self.opacity);
         let corners = [
             (min, a),
             (Vec2::new(max.x, min.y), Vec2::new(b.x, a.y)),
@@ -411,9 +489,16 @@ impl Ui {
         size.max(Vec2::ONE).as_uvec2().into()
     }
 
-    /// Draws everything since `begin` once `encoder` is submitted. If room was left for a picture, that is
-    /// where `picture` goes. Without a background, it goes on top of what is
-    /// there already.
+    /// Can only be used once in a frame.
+    pub fn logo(&mut self, area: Rect) {
+        self.logo_start = Some(self.vertices.len() as u32);
+        let [min, max] = [area.min, area.max].map(|corner| (corner * self.scale).round());
+        self.quad(min, max, [Vec2::ZERO, Vec2::ONE], Vec4::ONE, [0.0; 4]);
+    }
+
+    /// Draws everything since `begin` once `encoder` is submitted. If room was
+    /// left for a picture, that is where `picture` goes. Without a background, it
+    /// goes on top of what is there already.
     pub fn draw(
         &mut self,
         device: &wgpu::Device,
@@ -423,6 +508,8 @@ impl Ui {
         picture: Option<&wgpu::Texture>,
         background: Option<Vec4>,
     ) {
+        self.clip = Rect::EVERYWHERE;
+        self.opacity = 1.0;
         let everything_else = self.vertices.len() as u32;
         if let Some(area) = self.picture {
             let [min, max] = [area.min, area.max].map(|corner| (corner * self.scale).round());
@@ -458,8 +545,25 @@ impl Ui {
             pass.set_bind_group(1, &picture, &[]);
             pass.draw(everything_else..self.vertices.len() as u32, 0..1);
         }
+        // The logo is a different image from everything around it.
+        let logo = match self.logo_start {
+            Some(start) => start..(start + 6).min(everything_else),
+            None => 0..0,
+        };
         pass.set_bind_group(1, &self.glyphs_bind_group, &[]);
-        pass.draw(0..everything_else, 0..1);
+        pass.draw(0..logo.start, 0..1);
+        pass.set_bind_group(1, &self.logo_bind_group, &[]);
+        pass.draw(logo.clone(), 0..1);
+        pass.set_bind_group(1, &self.glyphs_bind_group, &[]);
+        pass.draw(logo.end..everything_else, 0..1);
+    }
+}
+
+/// Moves most of the way there in 50 ms.
+fn approach(value: &mut f32, target: f32, seconds: f32) {
+    *value += (target - *value) * (1.0 - (-seconds / 0.05).exp());
+    if (*value - target).abs() < 0.01 {
+        *value = target;
     }
 }
 
@@ -501,4 +605,20 @@ fn bind_image(
             },
         ],
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn animations_arrive() {
+        let mut value = 0.0;
+        approach(&mut value, 10.0, 0.05);
+        assert!((6.0..7.0).contains(&value));
+        for _ in 0..20 {
+            approach(&mut value, 10.0, 0.05);
+        }
+        assert_eq!(value, 10.0);
+    }
 }

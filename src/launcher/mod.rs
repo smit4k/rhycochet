@@ -1,6 +1,7 @@
 //! The window for choosing what to play. The selected map is shown playing in
 //! the look that has been chosen, along with its song.
 
+mod options;
 mod panel;
 mod saved;
 mod view;
@@ -12,7 +13,6 @@ use std::sync::mpsc::{Sender, channel};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
-use clap::ValueEnum;
 use glam::Vec2;
 use winit::event_loop::EventLoopProxy;
 use winit::keyboard::{Key, NamedKey};
@@ -33,10 +33,11 @@ use crate::render::renderer::Renderer;
 use crate::render::{Performance, Scene, Stage};
 use crate::replay::{self, Replay, Score};
 use crate::settings::{Settings, Video};
-use crate::ui::Ui;
 use crate::ui::theme::BACKGROUND;
+use crate::ui::{Rect, Ui};
 use panel::Tab;
 use saved::Saved;
+use widgets::{Grab, Handle, Scroll};
 
 /// What the launcher was last set to.
 pub fn saved_settings() -> Settings {
@@ -143,6 +144,8 @@ enum Action {
     SetDance(Options),
     /// Stops watching a replay, if there is one.
     Dance(Style),
+    /// Watches the last replays again, or else the newest.
+    ShowReplays,
     Watch(Watching),
     /// Adds a replay to those being shown, or takes it away.
     ToggleReplay(Watching),
@@ -151,20 +154,20 @@ enum Action {
     SetSettings(Settings),
     RemoveMapsFolder,
     ResetVideosFolder,
-    SetMode(Mode),
     CancelRecording,
     ShowRecorded,
     DismissRecorded,
-    Play,
+    /// Shows another part of the song.
+    Seek(f64),
+    Play(Mode),
 }
 
 /// What to do with the selected map.
-#[derive(Clone, Copy, Debug, Default, PartialEq, ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Mode {
-    /// Play it in this window
-    #[default]
+    /// Play it in this window.
     Watch,
-    /// Save it as a video
+    /// Save it as a video.
     Record,
 }
 
@@ -173,9 +176,6 @@ enum Mode {
 enum Menu {
     Style,
     Cursor,
-    Mods,
-    Replay,
-    Mode,
 }
 
 /// Where the replay being shown is from.
@@ -203,6 +203,8 @@ struct Selected {
     opened: Vec<Arc<Replay>>,
     /// Those to show instead of a dance. More than one is a knockout.
     watched: Vec<(Watching, Arc<Replay>)>,
+    /// Those that were shown before going back to a dance.
+    last_watched: Vec<(Watching, Arc<Replay>)>,
     since: Instant,
 }
 
@@ -305,20 +307,28 @@ pub struct Launcher {
     /// was sound as soon as the window opens.
     has_chosen: bool,
     error: Option<String>,
-    /// Play was pressed before the song was ready.
-    play_when_ready: bool,
+    /// What to do once the song is ready.
+    play_when_ready: Option<Mode>,
     /// Whether a file is being dragged over the window.
     pub dragging_file: bool,
     /// Those that were dropped since the last frame. They arrive one at a time,
     /// but should be opened together.
     dropped: Vec<PathBuf>,
-    animation: view::Animation,
-    /// What is open, and where its bottom left is.
-    menu: Option<(Menu, Vec2)>,
-    /// How far down it is, if it is too long to show all of it.
-    menu_scroll: f32,
-    /// Which end of the part to play is being dragged.
-    dragged_end: Option<usize>,
+    /// What is open, and the button that did so.
+    menu: Option<(Menu, Rect)>,
+    /// Explains what is under the mouse, and how far down that is.
+    tip: Option<(String, f32)>,
+    /// What is being dragged on the timeline.
+    grab: Option<Grab>,
+    /// Whether to show the options even if there isn't much room for them.
+    show_options: bool,
+    /// Whether the options are for replays instead of a dance.
+    shows_replays: bool,
+    maps_scroll: Scroll,
+    /// Whether the list should move to show the selected map.
+    show_selected: bool,
+    options_scroll: Scroll,
+    replays_scroll: Scroll,
     /// The page of the settings that is open.
     tab: Option<Tab>,
     /// The kinds of anti-aliasing that can be used.
@@ -363,13 +373,18 @@ impl Launcher {
             sound: Preview::default(),
             has_chosen: false,
             error: None,
-            play_when_ready: false,
+            play_when_ready: None,
             dragging_file: false,
             dropped: Vec::new(),
-            animation: view::Animation::new(&saved),
             menu: None,
-            menu_scroll: 0.0,
-            dragged_end: None,
+            tip: None,
+            grab: None,
+            show_options: false,
+            shows_replays: false,
+            maps_scroll: Scroll::new("maps"),
+            show_selected: false,
+            options_scroll: Scroll::new("options"),
+            replays_scroll: Scroll::new("replays"),
             tab: None,
             sample_counts: display.gpu.sample_counts.clone(),
             unsaved: false,
@@ -441,7 +456,7 @@ impl Launcher {
         let words: Vec<_> = query.split_whitespace().collect();
         let found = self.entries().filter(|entry| entry.matches(&words));
         self.found = found.cloned().collect();
-        self.animation.show_selected = true;
+        self.show_selected = true;
     }
 
     fn show_error(&mut self, error: &anyhow::Error) {
@@ -546,6 +561,10 @@ impl Launcher {
             .is_some_and(|selected| !selected.watched.is_empty())
     }
 
+    fn is_knockout(&self) -> bool {
+        self.replays().len() > 1
+    }
+
     /// How the selected map is played, which replays mostly decide themselves.
     fn changes(&self) -> Changes {
         Replay::shared_changes(&self.replays(), self.saved.changes)
@@ -584,7 +603,8 @@ impl Launcher {
     fn watch(&mut self, replays: Vec<(Watching, Arc<Replay>)>) -> Result<()> {
         self.has_chosen = true;
         self.error = None;
-        self.play_when_ready = false;
+        self.play_when_ready = None;
+        self.shows_replays |= !replays.is_empty();
         if let Some(selected) = &mut self.selected {
             selected.watched = replays;
             selected.since = Instant::now();
@@ -600,10 +620,42 @@ impl Launcher {
             style,
             ..self.saved.dance
         });
+        self.shows_replays = false;
         if self.is_replay() {
+            if let Some(selected) = &mut self.selected {
+                selected.last_watched = selected.watched.clone();
+            }
             self.watch(Vec::new())?;
         }
         Ok(())
+    }
+
+    fn show_replays(&mut self) -> Result<()> {
+        self.shows_replays = true;
+        let Some(selected) = &mut self.selected else {
+            return Ok(());
+        };
+        let mut replays = std::mem::take(&mut selected.last_watched);
+        if replays.is_empty() {
+            let opened = (!selected.opened.is_empty()).then_some(Watching::Opened(0));
+            let newest = selected.scores.first();
+            let newest = opened.or(newest.map(|score| Watching::Score(score.id)));
+            let Some(newest) = newest else {
+                return Ok(());
+            };
+            replays.push(self.load_replay(newest)?);
+        }
+        self.watch(replays)
+    }
+
+    /// Moves the preview to a time in the song.
+    fn seek(&mut self, song_ms: f64) {
+        let played_ms = self.changes().played_ms(song_ms);
+        if let (Some(stage), Some(selected)) = (&self.stage, &mut self.selected) {
+            let last_ms = stage.length_ms() - 1.0;
+            selected.since = ago(played_ms.min(last_ms) - preview_start_ms(stage));
+            self.has_chosen = true;
+        }
     }
 
     fn set_dance(&mut self, options: Options) {
@@ -626,7 +678,7 @@ impl Launcher {
             changes
         };
         self.unsaved = true;
-        self.play_when_ready = false;
+        self.play_when_ready = None;
         let playing_ms = self.preview_ms();
         self.update_stage()?;
         let (Some(stage), Some(selected)) = (&self.stage, &mut self.selected) else {
@@ -657,11 +709,13 @@ impl Launcher {
     /// is doing something else.
     fn play_preview(&mut self, has_focus: bool) {
         let (changes, picture_ms) = (self.changes(), self.preview_ms());
+        let is_seeking = matches!(self.grab, Some((Handle::Now, _)));
         let (Some(stage), Some(selected)) = (&self.stage, &mut self.selected) else {
             return self.sound.stop();
         };
         match selected.preview_song(changes) {
-            Some(song) if has_focus && self.has_chosen => {
+            // It would only stutter while another part is being looked for.
+            Some(song) if has_focus && self.has_chosen && !is_seeking => {
                 let audio = self.saved.settings.audio;
                 let time_ms = self.sound.follow(song, picture_ms, audio);
                 selected.since = ago(time_ms - preview_start_ms(stage));
@@ -692,7 +746,7 @@ impl Launcher {
 
     /// Starts saving the selected map as a video, in the background.
     fn record(&mut self, display: &Display) -> Result<()> {
-        self.play_when_ready = false;
+        self.play_when_ready = None;
         if self.recording.is_some() {
             return Ok(());
         }
@@ -760,13 +814,16 @@ impl Launcher {
             scores,
             opened: Vec::new(),
             watched: Vec::new(),
+            last_watched: Vec::new(),
             since: Instant::now(),
         });
         // These were for the previous map.
         self.saved.changes.start_ms = 0;
         self.saved.changes.end_ms = None;
-        self.dragged_end = None;
-        self.play_when_ready = false;
+        self.grab = None;
+        self.shows_replays = false;
+        self.replays_scroll = Scroll::new("replays");
+        self.play_when_ready = None;
         self.needs_ffmpeg = false;
         self.has_chosen = true;
         self.error = None;
@@ -916,7 +973,7 @@ impl Launcher {
                     self.update_stage()
                 }
                 (Some(selected), Err(error)) if selected.entry.path == path => {
-                    self.play_when_ready = false;
+                    self.play_when_ready = None;
                     Err(error)
                 }
                 // Another map has been selected since.
@@ -999,7 +1056,7 @@ impl Launcher {
         match key {
             Key::Named(NamedKey::ArrowDown) => self.select_nearby(1),
             Key::Named(NamedKey::ArrowUp) => self.select_nearby(-1),
-            Key::Named(NamedKey::Enter) => self.play_when_ready = self.can_play(),
+            Key::Named(NamedKey::Enter) => self.play(Mode::Watch),
             Key::Named(NamedKey::Escape) if self.menu.is_some() => self.menu = None,
             Key::Named(NamedKey::Escape) => {
                 self.query.clear();
@@ -1038,7 +1095,11 @@ impl Launcher {
             let path = entry.path.clone();
             self.try_select(&path);
         }
-        self.animation.show_selected = true;
+        self.show_selected = true;
+    }
+
+    fn play(&mut self, mode: Mode) {
+        self.play_when_ready = self.can_play().then_some(mode);
     }
 
     fn can_play(&self) -> bool {
@@ -1098,6 +1159,7 @@ impl Launcher {
                 Ok(())
             }
             Some(Action::Dance(style)) => self.dance(style),
+            Some(Action::ShowReplays) => self.show_replays(),
             Some(Action::Watch(watching)) => self
                 .load_replay(watching)
                 .and_then(|replay| self.watch(vec![replay])),
@@ -1118,10 +1180,8 @@ impl Launcher {
                 self.saved.save();
                 Ok(())
             }
-            Some(Action::SetMode(mode)) => {
-                self.saved.mode = mode;
-                self.saved.save();
-                self.play_when_ready = false;
+            Some(Action::Seek(song_ms)) => {
+                self.seek(song_ms);
                 Ok(())
             }
             Some(Action::CancelRecording) => {
@@ -1140,8 +1200,8 @@ impl Launcher {
                 self.recorded = None;
                 Ok(())
             }
-            Some(Action::Play) => {
-                self.play_when_ready = self.can_play();
+            Some(Action::Play(mode)) => {
+                self.play(mode);
                 Ok(())
             }
             None => Ok(()),
@@ -1157,14 +1217,16 @@ impl Launcher {
         // something is still being dragged.
         let ready = ui.mouse.pressed_at.is_none() && self.song().is_ok();
         self.play_preview(display.window.has_focus());
-        let start = self.play_when_ready && self.can_play() && ready;
-        if start && self.saved.mode == Mode::Record {
-            if let Err(error) = self.record(display) {
-                self.show_error(&error);
+        match self.play_when_ready.filter(|_| ready && self.can_play()) {
+            Some(Mode::Watch) => true,
+            Some(Mode::Record) => {
+                if let Err(error) = self.record(display) {
+                    self.show_error(&error);
+                }
+                false
             }
-            return false;
+            None => false,
         }
-        start
     }
 
     fn draw_preview(
@@ -1190,7 +1252,7 @@ impl Launcher {
     /// Hands over what is needed to play the selected map. It has to be given
     /// back with [`Self::finished`].
     pub fn start(&mut self) -> Result<(Scene, Song, String)> {
-        self.play_when_ready = false;
+        self.play_when_ready = None;
         let song = self.song()?;
         let selected = self.selected.as_ref().context("no map is selected")?;
         let scene = Scene {
@@ -1208,7 +1270,6 @@ impl Launcher {
         if let Some(selected) = &mut self.selected {
             selected.since = Instant::now();
         }
-        self.animation.skip();
         if let Err(error) = result {
             self.show_error(&error);
         }

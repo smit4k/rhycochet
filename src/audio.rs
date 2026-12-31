@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use kira::sound::PlaybackState;
 use kira::sound::static_sound::{StaticSoundData, StaticSoundHandle};
-use kira::{AudioManager, AudioManagerSettings, Decibels, Frame};
+use kira::{AudioManager, AudioManagerSettings, Decibels, Easing, Frame, StartTime, Tween};
 use signalsmith_stretch_rust::Stretcher;
 
 use crate::changes::Changes;
@@ -30,6 +30,14 @@ const OUTPUT_LATENCY_MS: f64 = 28.0;
 /// it normally does.
 const FADE_IN_MS: f64 = 10.0;
 const FADE_OUT_MS: f64 = 500.0;
+
+/// How long a preview takes to fade in and out, which is short enough for one
+/// to turn into the next.
+const PREVIEW_FADE: Tween = Tween {
+    start_time: StartTime::Immediate,
+    duration: Duration::from_millis(200),
+    easing: Easing::Linear,
+};
 
 /// A song that is decoded and ready to play. Copies share the same samples.
 #[derive(Clone)]
@@ -131,8 +139,7 @@ impl Song {
     pub fn play(self, settings: Audio) -> Result<Playback> {
         let sound = match self.0 {
             Some(data) => {
-                let mut manager = AudioManager::new(AudioManagerSettings::default())
-                    .context("could not open an audio output device")?;
+                let mut manager = open_output()?;
                 let handle = manager
                     .play(data.start_time(LEAD_IN).volume(decibels(settings.volume)))
                     .context("could not play the map's audio")?;
@@ -147,6 +154,11 @@ impl Song {
             offset_ms: settings.offset_ms.into(),
         })
     }
+}
+
+fn open_output() -> Result<AudioManager> {
+    AudioManager::new(AudioManagerSettings::default())
+        .context("could not open an audio output device")
 }
 
 /// Makes a sound shorter by `tempo`, without changing its pitch.
@@ -231,9 +243,105 @@ impl Playback {
     /// or if the map is silent.
     fn audio_position_ms(&self) -> Option<f64> {
         let (_, handle) = self.sound.as_ref()?;
-        let position_ms = handle.position() * 1000.0;
-        (handle.state() == PlaybackState::Playing && position_ms > 0.0)
-            .then_some(position_ms - OUTPUT_LATENCY_MS)
+        heard_ms(handle)
+    }
+}
+
+/// The position in a sound that can be heard, or `None` if it isn't playing.
+fn heard_ms(handle: &StaticSoundHandle) -> Option<f64> {
+    let position_ms = handle.position() * 1000.0;
+    (handle.state() == PlaybackState::Playing && position_ms > 0.0)
+        .then_some(position_ms - OUTPUT_LATENCY_MS)
+}
+
+/// Plays the song of whatever is selected in the launcher, along with its
+/// picture.
+#[derive(Default)]
+pub struct Preview {
+    /// Opened when it is first needed, as that takes a moment.
+    manager: Option<AudioManager>,
+    /// Whether playing didn't work, which isn't tried again until the next
+    /// time that something is played.
+    failed: bool,
+    playing: Option<Previewed>,
+}
+
+struct Previewed {
+    /// Only to know which it is.
+    frames: Arc<[Frame]>,
+    handle: StaticSoundHandle,
+    volume: f32,
+    clock: Clock,
+    last_update: Instant,
+}
+
+impl Preview {
+    /// Has to be called for every frame that has a song, which starts from
+    /// wherever the picture is. Returns the time that the picture should be at
+    /// to stay with it.
+    pub fn follow(&mut self, song: &Song, picture_ms: f64, settings: Audio) -> f64 {
+        let Some(sound) = &song.0 else {
+            self.stop();
+            return picture_ms;
+        };
+        let offset_ms = f64::from(settings.offset_ms);
+        let time_ms = picture_ms + offset_ms;
+        let now = Instant::now();
+        if let Some(playing) = &mut self.playing
+            && Arc::ptr_eq(&playing.frames, &sound.frames)
+        {
+            let elapsed_ms = (now - playing.last_update).as_secs_f64() * 1000.0;
+            // Otherwise the picture went somewhere else, such as to the start.
+            if !playing.clock.is_away_from(time_ms - elapsed_ms) {
+                playing.last_update = now;
+                if playing.volume != settings.volume {
+                    playing.volume = settings.volume;
+                    let volume = decibels(settings.volume);
+                    playing.handle.set_volume(volume, Tween::default());
+                }
+                let heard_ms = heard_ms(&playing.handle);
+                return playing.clock.advance(elapsed_ms, heard_ms) - offset_ms;
+            }
+        }
+        self.fade_out();
+        if !self.failed {
+            self.playing = self.start(sound, time_ms, settings.volume);
+            self.failed = self.playing.is_none();
+        }
+        picture_ms
+    }
+
+    /// `None` if there is nothing to play it with. The map can still be seen,
+    /// and watching it says what is wrong.
+    fn start(&mut self, sound: &StaticSoundData, time_ms: f64, volume: f32) -> Option<Previewed> {
+        if self.manager.is_none() {
+            self.manager = open_output().ok();
+        }
+        let from_ms = time_ms + OUTPUT_LATENCY_MS;
+        let seconds = |ms: f64| ms.max(0.0) / 1000.0;
+        let data = sound
+            .start_time(Duration::from_secs_f64(seconds(-from_ms)))
+            .start_position(seconds(from_ms))
+            .volume(decibels(volume))
+            .fade_in_tween((from_ms > 0.0).then_some(PREVIEW_FADE));
+        Some(Previewed {
+            frames: sound.frames.clone(),
+            handle: self.manager.as_mut()?.play(data).ok()?,
+            volume,
+            clock: Clock::new(time_ms),
+            last_update: Instant::now(),
+        })
+    }
+
+    pub fn stop(&mut self) {
+        self.fade_out();
+        self.failed = false;
+    }
+
+    fn fade_out(&mut self) {
+        if let Some(mut playing) = self.playing.take() {
+            playing.handle.stop(PREVIEW_FADE);
+        }
     }
 }
 
@@ -255,6 +363,10 @@ impl Clock {
 
     fn new(time_ms: f64) -> Self {
         Self { time_ms }
+    }
+
+    fn is_away_from(&self, time_ms: f64) -> bool {
+        (self.time_ms - time_ms).abs() > Self::MAX_DRIFT_MS
     }
 
     fn advance(&mut self, elapsed_ms: f64, audio_ms: Option<f64>) -> f64 {

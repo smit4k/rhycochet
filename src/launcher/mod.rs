@@ -1,5 +1,5 @@
-//! The window for choosing what to play. The selected map is shown playing,
-//! without sound, in the look that has been chosen.
+//! The window for choosing what to play. The selected map is shown playing in
+//! the look that has been chosen, along with its song.
 
 mod panel;
 mod saved;
@@ -19,7 +19,7 @@ use winit::keyboard::{Key, NamedKey};
 use winit::window::Window;
 
 use crate::app::Display;
-use crate::audio::Song;
+use crate::audio::{Preview, Song};
 use crate::changes::Changes;
 use crate::dance::{Options, Style};
 use crate::discord::Status;
@@ -190,9 +190,8 @@ impl Selected {
     fn changed_song(&mut self, changes: Changes, proxy: &EventLoopProxy<Message>) -> Option<&Song> {
         let changes = changes.of_song();
         let song = self.song.as_ref()?;
-        let is_ready = |(made_for, _): &&(Changes, Song)| *made_for == changes;
         let is_changing = self.changing.as_ref().is_some_and(|(to, _)| *to == changes);
-        if self.changed_song.as_ref().filter(is_ready).is_none() && !is_changing {
+        if self.ready_song(changes).is_none() && !is_changing {
             let handle = Arc::new(());
             let wanted = Arc::downgrade(&handle);
             self.changing = Some((changes, handle));
@@ -205,8 +204,13 @@ impl Selected {
                 }
             });
         }
-        let ready = self.changed_song.as_ref().filter(is_ready);
-        ready.map(|(_, song)| song)
+        self.ready_song(changes)
+    }
+
+    /// Returns the song as it will be played, if it has been made.
+    fn ready_song(&self, changes: Changes) -> Option<&Song> {
+        let (made_for, song) = self.changed_song.as_ref()?;
+        (*made_for == changes.of_song()).then_some(song)
     }
 }
 
@@ -225,6 +229,10 @@ pub struct Launcher {
     renderer: Option<Renderer>,
     stage: Option<Stage>,
     preview: Option<wgpu::Texture>,
+    sound: Preview,
+    /// Whether anything has been chosen yet, as it would be a surprise if there
+    /// was sound as soon as the window opens.
+    has_chosen: bool,
     error: Option<String>,
     /// Play was pressed before the song was ready.
     play_when_ready: bool,
@@ -271,6 +279,8 @@ impl Launcher {
             renderer: None,
             stage: None,
             preview: None,
+            sound: Preview::default(),
+            has_chosen: false,
             error: None,
             play_when_ready: false,
             dragging_file: false,
@@ -302,7 +312,10 @@ impl Launcher {
         let first = launcher.entries().next().map(|entry| entry.path.clone());
         match (map, last.or(first)) {
             (Some(path), _) => launcher.open(&[path]),
-            (None, Some(path)) => launcher.try_select(&path),
+            (None, Some(path)) => {
+                launcher.try_select(&path);
+                launcher.has_chosen = false;
+            }
             (None, None) => {}
         }
         launcher.search();
@@ -488,6 +501,7 @@ impl Launcher {
     }
 
     fn watch(&mut self, replays: Vec<(Watching, Arc<Replay>)>) -> Result<()> {
+        self.has_chosen = true;
         self.error = None;
         self.play_when_ready = false;
         if let Some(selected) = &mut self.selected {
@@ -544,9 +558,7 @@ impl Launcher {
         } else {
             changes.played_ms(previous.song_ms(playing_ms)) - preview_start_ms(stage)
         };
-        let elapsed = Duration::from_secs_f64(elapsed_ms.max(0.0) / 1000.0);
-        let now = Instant::now();
-        selected.since = now.checked_sub(elapsed).unwrap_or(now);
+        selected.since = ago(elapsed_ms);
         Ok(())
     }
 
@@ -558,6 +570,29 @@ impl Launcher {
         let start_ms = preview_start_ms(stage);
         let elapsed_ms = selected.since.elapsed().as_secs_f64() * 1000.0;
         start_ms + elapsed_ms % (stage.length_ms() - start_ms).max(1.0)
+    }
+
+    /// Plays the song along with the picture, unless it isn't ready or the user
+    /// is doing something else.
+    fn play_preview(&mut self, has_focus: bool) {
+        let (changes, picture_ms) = (self.changes(), self.preview_ms());
+        let (Some(stage), Some(selected)) = (&self.stage, &mut self.selected) else {
+            return self.sound.stop();
+        };
+        match selected.ready_song(changes) {
+            Some(song) if has_focus && self.has_chosen => {
+                let audio = self.saved.settings.audio;
+                let time_ms = self.sound.follow(song, picture_ms, audio);
+                selected.since = ago(time_ms - preview_start_ms(stage));
+            }
+            _ => self.sound.stop(),
+        }
+    }
+
+    /// Stops the song until the next frame that has focus. There might not be
+    /// any frames in the meantime, if the window is minimised.
+    pub fn lost_focus(&mut self) {
+        self.sound.stop();
     }
 
     /// The selected map's song, as it will be played.
@@ -646,6 +681,7 @@ impl Launcher {
         self.dragged_end = None;
         self.play_when_ready = false;
         self.needs_ffmpeg = false;
+        self.has_chosen = true;
         self.error = None;
         self.saved.selected = Some(path.to_owned());
         self.saved.save();
@@ -999,6 +1035,7 @@ impl Launcher {
         // This can take a while, so it starts before it is needed, but not while
         // something is still being dragged.
         let ready = ui.mouse.pressed_at.is_none() && self.song().is_ok();
+        self.play_preview(display.window.has_focus());
         let start = self.play_when_ready && self.can_play() && ready;
         if start && self.saved.mode == Mode::Record {
             if let Err(error) = self.record(display) {
@@ -1039,6 +1076,8 @@ impl Launcher {
             stage: self.stage.take().context("there is nothing to show")?,
             renderer: self.renderer.take().context("there is nothing to show")?,
         };
+        self.sound.stop();
+        self.has_chosen = true;
         Ok((scene, song, selected.map.title.clone()))
     }
 
@@ -1053,6 +1092,13 @@ impl Launcher {
             self.show_error(&error);
         }
     }
+}
+
+/// The time that was `ms` ago, or now if that is in the future.
+fn ago(ms: f64) -> Instant {
+    let now = Instant::now();
+    let elapsed = Duration::from_secs_f64(ms.max(0.0) / 1000.0);
+    now.checked_sub(elapsed).unwrap_or(now)
 }
 
 /// Where the preview starts from.

@@ -542,6 +542,7 @@ impl Running {
                     MouseScrollDelta::PixelDelta(position) => position.to_logical::<f32>(scale).y,
                 };
             }
+            WindowEvent::Focused(false) => launcher.lost_focus(),
             WindowEvent::HoveredFile(_) => launcher.dragging_file = true,
             WindowEvent::HoveredFileCancelled => launcher.dragging_file = false,
             WindowEvent::DroppedFile(path) => launcher.dropped(path),

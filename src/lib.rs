@@ -14,6 +14,8 @@ pub mod record;
 pub mod render;
 pub mod replay;
 pub mod settings;
+#[cfg(windows)]
+mod splash;
 mod ui;
 
 pub use launcher::saved_recording;

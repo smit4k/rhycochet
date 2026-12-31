@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
@@ -18,7 +19,7 @@ use crate::audio::{Playback, Song};
 use crate::discord::{Discord, Status, Watching};
 use crate::game::Game;
 use crate::gpu::Gpu;
-use crate::launcher::{Launcher, Message, saved_settings};
+use crate::launcher::{Launcher, Message, Preloaded, saved_settings};
 use crate::map::Map;
 use crate::render::{Performance, Scene, Stage};
 use crate::settings::{Graphics, Settings};
@@ -28,7 +29,9 @@ const TITLE: &str = "rhycochet";
 
 /// Opens the launcher, optionally with a map already selected.
 pub fn launch(map: Option<PathBuf>) -> Result<()> {
-    run(Start::Launcher(map))
+    // This can be done while the window opens.
+    let preloaded = std::thread::spawn(Preloaded::load);
+    run(Start::Launcher(map, preloaded))
 }
 
 /// Plays the map in a window until it ends or the window is closed. Graphics
@@ -76,7 +79,7 @@ fn run(start: Start) -> Result<()> {
 
 /// What to do once the window is open.
 enum Start {
-    Launcher(Option<PathBuf>),
+    Launcher(Option<PathBuf>, JoinHandle<Preloaded>),
     Play(Box<PlayOnly>),
 }
 
@@ -303,7 +306,7 @@ impl App {
             return Ok(()); // already open
         };
         let (title, size) = match &start {
-            Start::Launcher(_) => (TITLE, LogicalSize::new(1080, 680)),
+            Start::Launcher(..) => (TITLE, LogicalSize::new(1080, 680)),
             Start::Play(play) => (&*play.title, LogicalSize::new(1280, 720)),
         };
         let mut attributes = Window::default_attributes()
@@ -311,9 +314,10 @@ impl App {
             .with_inner_size(size);
         #[cfg(windows)]
         {
-            attributes = with_icon(attributes, event_loop);
+            // It is shown once there is something in it.
+            attributes = with_icon(attributes, event_loop).with_visible(false);
         }
-        if matches!(start, Start::Launcher(_)) {
+        if matches!(start, Start::Launcher(..)) {
             attributes = attributes.with_min_inner_size(LogicalSize::new(1066, 480));
         }
         if let Start::Play(play) = &start
@@ -324,11 +328,15 @@ impl App {
         let window = event_loop
             .create_window(attributes)
             .context("could not open a window")?;
+        #[cfg(windows)]
+        crate::splash::show(&window);
         let mut display = pollster::block_on(Display::new(event_loop, window))?;
         let ui = Ui::new(&display.gpu.device, display.gpu.format)?;
         let running = match start {
-            Start::Launcher(map) => {
-                let launcher = Launcher::new(&display, self.proxy.clone(), map);
+            Start::Launcher(map, preloaded) => {
+                let preloaded = preloaded.join();
+                let preloaded = preloaded.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+                let launcher = Launcher::new(&display, self.proxy.clone(), preloaded, map);
                 let discord = launcher.settings().discord;
                 Running {
                     discord: discord.then(|| Discord::new(launcher.status())),
@@ -627,6 +635,28 @@ fn frame_latency(vsync: bool) -> u32 {
     if vsync { 1 } else { 2 }
 }
 
+async fn find_gpu(
+    event_loop: &ActiveEventLoop,
+    window: &Arc<Window>,
+    backends: wgpu::Backends,
+) -> Result<(wgpu::Surface<'static>, wgpu::Adapter)> {
+    let display = Box::new(event_loop.owned_display_handle());
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends,
+        ..wgpu::InstanceDescriptor::new_with_display_handle(display)
+    });
+    let surface = instance.create_surface(window.clone())?;
+    let adapter = instance
+        .request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: Some(&surface),
+            ..Default::default()
+        })
+        .await
+        .context("could not find a usable GPU")?;
+    Ok((surface, adapter))
+}
+
 /// A window and what is needed to draw to it.
 pub struct Display {
     pub window: Arc<Window>,
@@ -638,18 +668,13 @@ pub struct Display {
 impl Display {
     async fn new(event_loop: &ActiveEventLoop, window: Window) -> Result<Self> {
         let window = Arc::new(window);
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle(
-            Box::new(event_loop.owned_display_handle()),
-        ));
-        let surface = instance.create_surface(window.clone())?;
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: Some(&surface),
-                ..Default::default()
-            })
-            .await
-            .context("could not find a usable GPU")?;
+        let (surface, adapter) = match find_gpu(event_loop, &window, wgpu::Backends::VULKAN).await {
+            Ok((surface, adapter)) if adapter.get_info().device_type != wgpu::DeviceType::Cpu => {
+                (surface, adapter)
+            }
+            // Looking for every kind takes much longer, and is rarely needed.
+            _ => find_gpu(event_loop, &window, wgpu::Backends::all()).await?,
+        };
         let size = window.inner_size();
         let mut config = surface
             .get_default_config(&adapter, size.width.max(1), size.height.max(1))

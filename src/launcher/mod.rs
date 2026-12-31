@@ -251,6 +251,38 @@ impl Selected {
     }
 }
 
+/// What the launcher needs that takes a while to load, but doesn't need a window.
+pub struct Preloaded {
+    saved: Saved,
+    library: Vec<Entry>,
+    files: Result<GameFiles>,
+}
+
+impl Preloaded {
+    pub fn load() -> Self {
+        let saved = Saved::load();
+        let (files, library) = std::thread::scope(|scope| {
+            let files = scope.spawn(|| find_game(&saved));
+            let library = library::game_maps();
+            let files = files.join();
+            let files = files.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            (files, library)
+        });
+        Self {
+            saved,
+            library,
+            files,
+        }
+    }
+}
+
+fn find_game(saved: &Saved) -> Result<GameFiles> {
+    match &saved.game {
+        Some(path) => GameFiles::open(path).or_else(|_| GameFiles::find()),
+        None => GameFiles::find(),
+    }
+}
+
 pub struct Launcher {
     saved: Saved,
     /// Maps in the game's library, and in the user's own folder of them.
@@ -306,10 +338,19 @@ pub struct Launcher {
 }
 
 impl Launcher {
-    pub fn new(display: &Display, proxy: EventLoopProxy<Message>, map: Option<PathBuf>) -> Self {
-        let saved = Saved::load();
+    pub fn new(
+        display: &Display,
+        proxy: EventLoopProxy<Message>,
+        preloaded: Preloaded,
+        map: Option<PathBuf>,
+    ) -> Self {
+        let Preloaded {
+            saved,
+            library,
+            files,
+        } = preloaded;
         let mut launcher = Self {
-            library: library::game_maps(),
+            library,
             folder_maps: None,
             query: String::new(),
             found: Vec::new(),
@@ -340,7 +381,7 @@ impl Launcher {
             proxy,
             saved,
         };
-        if let Err(error) = launcher.load_game(display) {
+        if let Err(error) = files.and_then(|files| launcher.load_game(files, display)) {
             launcher.show_error(&error);
         }
         let map = map.map(|path| std::path::absolute(&path).unwrap_or(path));
@@ -407,11 +448,7 @@ impl Launcher {
         self.error = Some(format!("{error:#}"));
     }
 
-    fn load_game(&mut self, display: &Display) -> Result<()> {
-        let files = match &self.saved.game {
-            Some(path) => GameFiles::open(path).or_else(|_| GameFiles::find()),
-            None => GameFiles::find(),
-        }?;
+    fn load_game(&mut self, files: GameFiles, display: &Display) -> Result<()> {
         let profile = self.saved.look.profile().unwrap_or_else(|error| {
             // A look that has gone missing shouldn't stop everything else.
             self.show_error(&error);
@@ -913,7 +950,8 @@ impl Launcher {
             Message::Picked(Pick::Game, path) => {
                 self.error = None;
                 let previous = self.saved.game.replace(path);
-                let result = self.load_game(display);
+                let files = find_game(&self.saved);
+                let result = files.and_then(|files| self.load_game(files, display));
                 if result.is_err() {
                     self.saved.game = previous;
                 }

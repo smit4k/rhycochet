@@ -9,6 +9,8 @@ use memmap2::Mmap;
 use crate::render::renderer::{DynamicBuffer, create_texture, upload_glyphs};
 use crate::render::text::{ATLAS_SIZE, Alignment, FontData, Typesetter};
 
+pub const REGULAR_FONT: &[u8] = include_bytes!("../assets/fonts/Geist-Regular.otf");
+
 /// Colours are sRGB.
 pub mod theme {
     use glam::Vec4;
@@ -252,7 +254,7 @@ impl Ui {
         let glyphs = create_texture(device, [ATLAS_SIZE; 2], 1);
         // In the order of `Weight`.
         let fonts: [&'static [u8]; 3] = [
-            include_bytes!("../assets/fonts/Geist-Regular.otf"),
+            REGULAR_FONT,
             include_bytes!("../assets/fonts/Geist-Medium.otf"),
             include_bytes!("../assets/fonts/Geist-SemiBold.otf"),
         ];

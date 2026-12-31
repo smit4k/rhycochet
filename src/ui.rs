@@ -9,39 +9,42 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Vec2, Vec4};
 use memmap2::Mmap;
 
-use crate::render::renderer::{DynamicBuffer, create_texture, upload_glyphs, upload_image};
+use crate::render::renderer::{DynamicBuffer, create_texture, upload_glyphs};
 use crate::render::text::{ATLAS_SIZE, Alignment, FontData, Typesetter};
 
-pub const REGULAR_FONT: &[u8] = include_bytes!("../assets/fonts/Geist-Regular.otf");
+/// Everything is written in this.
+pub const FONT: &[u8] = include_bytes!("../assets/fonts/Quicksand-Bold.ttf");
+pub const FONT_NAME: &str = "Quicksand";
 
 /// Colours are sRGB.
 pub mod theme {
     use glam::Vec4;
 
-    pub const BACKGROUND: Vec4 = rgb(0x0b0b0d);
-    pub const PANEL: Vec4 = rgb(0x101013);
-    pub const BORDER: Vec4 = rgb(0x1e1e22);
+    pub const BACKGROUND: Vec4 = rgb(0x1c1c1c);
+    pub const PANEL: Vec4 = rgb(0x161616);
+    pub const BORDER: Vec4 = rgb(0x2a2a2a);
     pub const HOVER: Vec4 = white(0.04);
-    /// Behind a few options to choose from, and the light behind the chosen one.
-    pub const TRACK: Vec4 = rgb(0x070708);
-    pub const SEGMENT: Vec4 = rgb(0x26262b);
-    /// Buttons that aren't under the mouse.
-    pub const RAISED: Vec4 = rgb(0x1a1a1e);
-    pub const TEXT: Vec4 = rgb(0xececee);
-    pub const MUTED: Vec4 = rgb(0x9a9aa3);
-    pub const FAINT: Vec4 = rgb(0x676770);
-    pub const RED: Vec4 = rgb(0xef6b6b);
+    /// Behind something that opens a menu.
+    pub const FIELD: Vec4 = rgb(0x262626);
+    /// Behind what is chosen, and buttons.
+    pub const RAISED: Vec4 = rgb(0x303030);
+    /// What sliders go along.
+    pub const TRACK: Vec4 = rgb(0x3c3c3c);
+    pub const TEXT: Vec4 = rgb(0xf0f0f0);
+    pub const MUTED: Vec4 = rgb(0x9a9a9a);
+    pub const FAINT: Vec4 = rgb(0x6a6a6a);
+    pub const RED: Vec4 = rgb(0xe27272);
 
-    /// The game's colour for a difficulty from 1 to 5. They are from Sound Space
-    /// Plus, which Rhythia came from, and red is known to be the same.
+    /// The colour of a difficulty from 1 to 5. They are like the game's, but
+    /// softer so that a list of them is easy to read.
     pub const fn difficulty(level: u8) -> Vec4 {
         rgb(match level {
-            1 => 0x00ff00,
-            2 => 0xffb900,
-            3 => 0xff0000,
-            4 => 0xd76aff,
-            5 => 0x36304f,
-            _ => 0xffffff,
+            1 => 0x7ccb7c,
+            2 => 0xddb04a,
+            3 => 0xe27272,
+            4 => 0xbf8fe0,
+            5 => 0xa49dbe,
+            _ => 0x9a9a9a,
         })
     }
 
@@ -55,13 +58,6 @@ pub mod theme {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-pub enum Weight {
-    Regular,
-    Medium,
-    SemiBold,
-}
-
 #[derive(Clone, Copy)]
 pub enum Align {
     Left,
@@ -72,17 +68,12 @@ pub enum Align {
 #[derive(Clone, Copy)]
 pub struct Style {
     pub size: f32,
-    pub weight: Weight,
     pub colour: Vec4,
 }
 
 impl Style {
-    pub const fn new(size: f32, weight: Weight, colour: Vec4) -> Self {
-        Self {
-            size,
-            weight,
-            colour,
-        }
+    pub const fn new(size: f32, colour: Vec4) -> Self {
+        Self { size, colour }
     }
 }
 
@@ -122,6 +113,14 @@ impl Rect {
         Self {
             min: self.min + amount,
             max: self.max - amount,
+        }
+    }
+
+    /// The part that is inside of another too.
+    pub fn overlap(&self, other: Self) -> Self {
+        Self {
+            min: self.min.max(other.min),
+            max: self.max.min(other.max),
         }
     }
 }
@@ -182,8 +181,6 @@ pub struct Ui {
     vertices: Vec<Vertex>,
     /// Where the picture is, if there is one. It is drawn below all else.
     picture: Option<Rect>,
-    /// Which vertex the logo starts from, if it is shown.
-    logo_start: Option<u32>,
 
     pipeline: wgpu::RenderPipeline,
     image_layout: wgpu::BindGroupLayout,
@@ -192,16 +189,11 @@ pub struct Ui {
     screen_bind_group: wgpu::BindGroup,
     glyphs: wgpu::Texture,
     glyphs_bind_group: wgpu::BindGroup,
-    logo_bind_group: wgpu::BindGroup,
     buffer: DynamicBuffer,
 }
 
 impl Ui {
-    pub fn new(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        format: wgpu::TextureFormat,
-    ) -> Result<Self> {
+    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Result<Self> {
         let screen_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("screen size"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -287,15 +279,7 @@ impl Ui {
             mapped_at_creation: false,
         });
         let glyphs = create_texture(device, [ATLAS_SIZE; 2], 1);
-        let logo = image::load_from_memory(include_bytes!("../assets/logo/rhycochet-64.png"))?;
-        let logo = upload_image(device, queue, logo.into_rgba8());
-        // In the order of `Weight`.
-        let fonts: [&'static [u8]; 3] = [
-            REGULAR_FONT,
-            include_bytes!("../assets/fonts/Geist-Medium.otf"),
-            include_bytes!("../assets/fonts/Geist-SemiBold.otf"),
-        ];
-        let fonts = fonts.map(|font| Box::new(font) as FontData).into();
+        let fonts = vec![Box::new(FONT) as FontData];
         Ok(Self {
             mouse: Mouse::default(),
             clip: Rect::EVERYWHERE,
@@ -308,7 +292,6 @@ impl Ui {
             scale: 1.0,
             vertices: Vec::new(),
             picture: None,
-            logo_start: None,
             screen_bind_group: device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("screen size"),
                 layout: &screen_layout,
@@ -318,7 +301,6 @@ impl Ui {
                 }],
             }),
             glyphs_bind_group: bind_image(device, &image_layout, &sampler, &glyphs),
-            logo_bind_group: bind_image(device, &image_layout, &sampler, &logo),
             pipeline,
             image_layout,
             sampler,
@@ -337,7 +319,6 @@ impl Ui {
         }
         self.vertices.clear();
         self.picture = None;
-        self.logo_start = None;
         self.clip = Rect::EVERYWHERE;
         self.opacity = 1.0;
         self.over_button = false;
@@ -434,15 +415,44 @@ impl Ui {
             }));
     }
 
+    /// Draws a straight line with round ends. It is left out if any of it is
+    /// outside of `clip`, so it is only for small things.
+    pub fn line(&mut self, from: Vec2, to: Vec2, width: f32, colour: Vec4) {
+        let area = Rect {
+            min: from.min(to),
+            max: from.max(to),
+        };
+        if area.shrink(-width / 2.0).overlap(self.clip) != area.shrink(-width / 2.0) {
+            return;
+        }
+        let middle = from.midpoint(to) * self.scale;
+        let along = (to - from).normalize_or(Vec2::X);
+        let radius = width * self.scale / 2.0;
+        let half = Vec2::new(from.distance(to) * self.scale / 2.0 + radius, radius);
+        let shape = [half.x, half.y, radius, 0.0];
+        let colour = colour.with_w(colour.w * self.opacity);
+        // There is some room around it for smooth edges.
+        let outer = half + 1.0;
+        let corners = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+            .map(|corner| Vec2::from(corner) * outer);
+        self.vertices
+            .extend([0, 1, 2, 0, 2, 3].map(|i: usize| Vertex {
+                position: (middle + along.rotate(corners[i])).into(),
+                uv: corners[i].into(),
+                colour: colour.into(),
+                shape,
+            }));
+    }
+
     pub fn width(&mut self, text: &str, style: Style) -> f32 {
         let pixels = (style.size * self.scale).round();
-        self.typesetter.width(text, style.weight as usize) * pixels / self.scale
+        self.typesetter.width(text, 0) * pixels / self.scale
     }
 
     /// Draws a line of text, with capital letters centred on `y`. If it is
     /// wider than `max_width` then its end is left out.
     pub fn text(&mut self, text: &str, x: f32, y: f32, align: Align, max_width: f32, style: Style) {
-        const CAPITAL_HEIGHT: f32 = 0.71;
+        const CAPITAL_HEIGHT: f32 = 0.7;
         let shortened = (self.width(text, style) > max_width).then(|| {
             let mut kept = text.to_owned();
             while kept.pop().is_some() {
@@ -456,10 +466,9 @@ impl Ui {
         let text = shortened.as_deref().unwrap_or(text);
 
         let pixels = (style.size * self.scale).round().max(1.0);
-        let font = style.weight as usize;
         let (glyphs, width) = self
             .typesetter
-            .lay_out(text, font, pixels as u32, Alignment::Pixels);
+            .lay_out(text, 0, pixels as u32, Alignment::Pixels);
         let left = x * self.scale
             - match align {
                 Align::Left => 0.0,
@@ -487,13 +496,6 @@ impl Ui {
         self.picture = Some(area);
         let size = (area.max * self.scale).round() - (area.min * self.scale).round();
         size.max(Vec2::ONE).as_uvec2().into()
-    }
-
-    /// Can only be used once in a frame.
-    pub fn logo(&mut self, area: Rect) {
-        self.logo_start = Some(self.vertices.len() as u32);
-        let [min, max] = [area.min, area.max].map(|corner| (corner * self.scale).round());
-        self.quad(min, max, [Vec2::ZERO, Vec2::ONE], Vec4::ONE, [0.0; 4]);
     }
 
     /// Draws everything since `begin` once `encoder` is submitted. If room was
@@ -545,17 +547,8 @@ impl Ui {
             pass.set_bind_group(1, &picture, &[]);
             pass.draw(everything_else..self.vertices.len() as u32, 0..1);
         }
-        // The logo is a different image from everything around it.
-        let logo = match self.logo_start {
-            Some(start) => start..(start + 6).min(everything_else),
-            None => 0..0,
-        };
         pass.set_bind_group(1, &self.glyphs_bind_group, &[]);
-        pass.draw(0..logo.start, 0..1);
-        pass.set_bind_group(1, &self.logo_bind_group, &[]);
-        pass.draw(logo.clone(), 0..1);
-        pass.set_bind_group(1, &self.glyphs_bind_group, &[]);
-        pass.draw(logo.end..everything_else, 0..1);
+        pass.draw(0..everything_else, 0..1);
     }
 }
 

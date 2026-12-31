@@ -12,7 +12,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize};
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::keyboard::{Key, NamedKey};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
 
 use crate::audio::{Playback, Song};
@@ -24,7 +24,7 @@ use crate::launcher::{Launcher, Message, Preloaded, saved_settings};
 use crate::map::Map;
 use crate::render::{Performance, Scene, Stage};
 use crate::settings::{Graphics, Settings};
-use crate::ui::{Align, Rect, Style, Ui, Weight, theme};
+use crate::ui::{Align, Rect, Style, Ui, theme};
 
 const TITLE: &str = "rhycochet";
 
@@ -114,6 +114,8 @@ struct Running {
     /// is a frame being drawn. The launcher always has it, as there is no use
     /// in drawing more often.
     changed_vsync: Option<bool>,
+    /// Which of Ctrl, Alt and so on are held.
+    modifiers: ModifiersState,
     /// `None` if it is turned off.
     discord: Option<Discord>,
 }
@@ -225,8 +227,8 @@ impl Playing {
         } else if self.graphics.show_fps {
             const LINE_HEIGHT: f32 = 18.0;
             const VALUES_LEFT: f32 = 40.0;
-            let label = Style::new(12.0, Weight::Regular, theme::MUTED);
-            let value = Style::new(12.0, Weight::Medium, theme::TEXT);
+            let label = Style::new(12.0, theme::MUTED);
+            let value = Style::new(12.0, theme::TEXT);
             let lines = [("Draw", &self.counter.draw), ("Work", &self.counter.work)];
             let widths = lines.map(|(_, text)| ui.width(text, value));
             let width = VALUES_LEFT + widths[0].max(widths[1]);
@@ -369,7 +371,7 @@ impl App {
         #[cfg(windows)]
         crate::splash::show(&window);
         let mut display = pollster::block_on(Display::new(event_loop, window))?;
-        let ui = Ui::new(&display.gpu.device, &display.gpu.queue, display.gpu.format)?;
+        let ui = Ui::new(&display.gpu.device, display.gpu.format)?;
         let running = match start {
             Start::Launcher(map, preloaded) => {
                 let preloaded = preloaded.join();
@@ -384,6 +386,7 @@ impl App {
                     playing: None,
                     debug: false,
                     changed_vsync: None,
+                    modifiers: ModifiersState::default(),
                 }
             }
             Start::Play(play) => {
@@ -410,6 +413,7 @@ impl App {
                     playing: Some(playing),
                     debug: false,
                     changed_vsync: None,
+                    modifiers: ModifiersState::default(),
                 }
             }
         };
@@ -559,7 +563,8 @@ impl Running {
             }
             (_, Key::Named(NamedKey::Escape)) if self.playing.is_some() => self.stop(event_loop),
             (Some(launcher), _) if self.playing.is_none() => {
-                launcher.key(key, event.text.as_deref());
+                let ctrl = self.modifiers.control_key() && !self.modifiers.alt_key();
+                launcher.key(key, event.text.as_deref(), ctrl);
             }
             _ => {}
         }
@@ -643,6 +648,7 @@ impl ApplicationHandler<Message> for App {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => running.display.resize(size),
             WindowEvent::KeyboardInput { event, .. } => running.key(event_loop, &event),
+            WindowEvent::ModifiersChanged(modifiers) => running.modifiers = modifiers.state(),
             WindowEvent::RedrawRequested => {
                 let result = running.redraw(event_loop);
                 self.attempt(event_loop, |_| result);

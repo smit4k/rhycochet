@@ -52,7 +52,7 @@ jobs:
         run: |
           New-Item -ItemType Directory rhycochet/licenses | Out-Null
           Copy-Item target/release/rhycochet.exe, ffmpeg/bin/ffmpeg.exe, LICENSE rhycochet
-          Copy-Item assets/fonts/OFL.txt rhycochet/licenses/Geist.txt
+          Copy-Item assets/fonts/OFL.txt rhycochet/licenses/Quicksand.txt
           Copy-Item ffmpeg/LICENSE rhycochet/licenses/ffmpeg.txt
           # This says where to get its source code.
           Copy-Item ffmpeg/README.txt rhycochet/licenses/ffmpeg-readme.txt

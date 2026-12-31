@@ -4,6 +4,7 @@
 mod options;
 mod panel;
 mod saved;
+mod text_box;
 mod view;
 mod widgets;
 
@@ -35,8 +36,10 @@ use crate::replay::{self, Replay, Score};
 use crate::settings::{Settings, Video};
 use crate::ui::theme::BACKGROUND;
 use crate::ui::{Rect, Ui};
+use options::Tip;
 use panel::Tab;
 use saved::Saved;
+use text_box::TextBox;
 pub use view::title;
 use widgets::{Grab, Handle, Scroll};
 
@@ -178,6 +181,7 @@ enum Mode {
 enum Menu {
     Style,
     Cursor,
+    Look,
 }
 
 /// Where the replay being shown is from.
@@ -293,7 +297,7 @@ pub struct Launcher {
     library: Vec<Entry>,
     /// How many maps there are in that folder, once they have been listed.
     folder_maps: Option<usize>,
-    query: String,
+    query: TextBox,
     /// The maps that match what is being searched for.
     found: Vec<Entry>,
     selected: Option<Selected>,
@@ -318,12 +322,10 @@ pub struct Launcher {
     dropped: Vec<PathBuf>,
     /// What is open, and the button that did so.
     menu: Option<(Menu, Rect)>,
-    /// Explains what is under the mouse, and how far down that is.
-    tip: Option<(String, f32)>,
+    /// Explains what is under the mouse.
+    tip: Option<Tip>,
     /// What is being dragged on the timeline.
     grab: Option<Grab>,
-    /// Whether to show the options even if there isn't much room for them.
-    show_options: bool,
     /// Whether the options are for replays instead of a dance.
     shows_replays: bool,
     maps_scroll: Scroll,
@@ -331,6 +333,7 @@ pub struct Launcher {
     show_selected: bool,
     options_scroll: Scroll,
     replays_scroll: Scroll,
+    settings_scroll: Scroll,
     /// The page of the settings that is open.
     tab: Option<Tab>,
     /// The kinds of anti-aliasing that can be used.
@@ -364,7 +367,7 @@ impl Launcher {
         let mut launcher = Self {
             library,
             folder_maps: None,
-            query: String::new(),
+            query: TextBox::new(),
             found: Vec::new(),
             selected: None,
             game: None,
@@ -381,12 +384,12 @@ impl Launcher {
             menu: None,
             tip: None,
             grab: None,
-            show_options: false,
             shows_replays: false,
             maps_scroll: Scroll::new("maps"),
             show_selected: false,
             options_scroll: Scroll::new("options"),
             replays_scroll: Scroll::new("replays"),
+            settings_scroll: Scroll::new("settings"),
             tab: None,
             sample_counts: display.gpu.sample_counts.clone(),
             unsaved: false,
@@ -454,7 +457,7 @@ impl Launcher {
 
     /// Has to be called when the maps or what is being searched for changes.
     fn search(&mut self) {
-        let query = self.query.to_lowercase();
+        let query = self.query.text().to_lowercase();
         let words: Vec<_> = query.split_whitespace().collect();
         let found = self.entries().filter(|entry| entry.matches(&words));
         self.found = found.cloned().collect();
@@ -1049,7 +1052,9 @@ impl Launcher {
         }
     }
 
-    pub fn key(&mut self, key: &Key, text: Option<&str>) {
+    /// `ctrl` is whether that is held, without Alt as together they are used to
+    /// type some letters.
+    pub fn key(&mut self, key: &Key, text: Option<&str>, ctrl: bool) {
         if self.tab.is_some() {
             if *key == Key::Named(NamedKey::Escape) {
                 self.tab = None;
@@ -1057,6 +1062,11 @@ impl Launcher {
             return;
         }
         match key {
+            Key::Character(letter) if ctrl => {
+                if letter.eq_ignore_ascii_case("a") {
+                    self.query.select_all();
+                }
+            }
             Key::Named(NamedKey::ArrowDown) => self.select_nearby(1),
             Key::Named(NamedKey::ArrowUp) => self.select_nearby(-1),
             Key::Named(NamedKey::Enter) => self.play(Mode::Watch),
@@ -1066,16 +1076,11 @@ impl Launcher {
                 self.search();
             }
             Key::Named(NamedKey::Backspace) => {
-                self.query.pop();
+                self.query.delete();
                 self.search();
             }
             _ => {
-                let typed = text.unwrap_or_default().chars();
-                self.query.extend(typed.filter(|c| !c.is_control()));
-                // Spaces before anything else don't do anything.
-                if self.query.trim().is_empty() {
-                    self.query.clear();
-                }
+                self.query.add(text.unwrap_or_default());
                 self.search();
             }
         }
@@ -1130,7 +1135,9 @@ impl Launcher {
         let (action, preview_size) = self.view(ui, size);
         let (device, queue) = (&display.gpu.device, &display.gpu.queue);
         let mut encoder = device.create_command_encoder(&Default::default());
-        self.draw_preview(display, &mut encoder, preview_size);
+        if let Some(size) = preview_size {
+            self.draw_preview(display, &mut encoder, size);
+        }
         let preview = self.stage.as_ref().and(self.preview.as_ref());
         ui.draw(
             device,

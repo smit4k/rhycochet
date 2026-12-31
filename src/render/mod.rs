@@ -11,7 +11,7 @@ pub(crate) mod renderer;
 mod stage;
 pub(crate) mod text;
 
-pub(crate) use players::colour as player_colour;
+pub(crate) use players::{colour as player_colour, with_commas};
 pub use renderer::{Drawn, Renderer};
 pub use stage::{Performance, Stage};
 

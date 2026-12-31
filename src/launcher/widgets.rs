@@ -4,17 +4,20 @@ use std::ops::Range;
 
 use glam::{Vec2, Vec4};
 
-use crate::ui::theme::{BACKGROUND, BORDER, FAINT, HOVER, MUTED, RAISED, SEGMENT, TEXT, TRACK};
-use crate::ui::{Align, Mouse, Rect, Response, Style, Ui, Weight};
+use crate::ui::theme::{BACKGROUND, FAINT, FIELD, HOVER, MUTED, RAISED, TEXT, TRACK};
+use crate::ui::{Align, Mouse, Rect, Response, Style, Ui};
 
 /// What most things are written in, and what stands out from that.
-pub const LABEL: Style = Style::new(13.5, Weight::Regular, MUTED);
-pub const VALUE: Style = Style::new(13.5, Weight::Regular, TEXT);
+pub const LABEL: Style = Style::new(14.0, MUTED);
+pub const VALUE: Style = Style::new(14.0, TEXT);
 /// For details.
-pub const SMALL: Style = Style::new(12.0, Weight::Regular, MUTED);
+pub const SMALL: Style = Style::new(13.0, MUTED);
 
-pub const SWITCH_WIDTH: f32 = 38.0;
-const TIME_HEIGHT: f32 = 22.0;
+/// The corners of anything that has a background.
+pub const RADIUS: f32 = 4.0;
+/// How big the box to tick is in a list of options.
+pub const BOX_SIZE: f32 = 15.0;
+const TIME_HEIGHT: f32 = 26.0;
 
 /// A list that can be longer than the room there is for it.
 pub struct Scroll {
@@ -53,7 +56,7 @@ impl Scroll {
             let length = (height * height / content_height).max(24.0);
             let top = area.min.y + (height - length) * self.position / furthest;
             let bar = Rect::new(area.max.x - 5.0, top, 3.0, length);
-            ui.fill(bar, 1.5, SEGMENT);
+            ui.fill(bar, 1.5, TRACK);
         }
     }
 }
@@ -77,7 +80,6 @@ pub fn text_button(ui: &mut Ui, text: &'static str, x: f32, y: f32, align: Align
     let area = Rect::new(left - 10.0, y - 16.0, width + 20.0, 32.0);
     let response = ui.button(area);
     let light = light(ui, text, area.min, response);
-    ui.fill(area, 7.0, HOVER.with_w(HOVER.w * light));
     let style = Style {
         colour: MUTED.lerp(TEXT, light),
         ..LABEL
@@ -96,19 +98,12 @@ pub fn big_button(ui: &mut Ui, area: Rect, text: &'static str, main: bool, enabl
     let light = light(ui, if main { "main" } else { "other" }, area.min, response);
     let (colour, text_colour) = match (main, enabled) {
         (true, true) => (TEXT.lerp(Vec4::ONE, light), BACKGROUND),
-        (_, false) => (RAISED, FAINT),
-        (false, true) => (RAISED.lerp(SEGMENT, light), TEXT),
+        (_, false) => (FIELD, FAINT),
+        (false, true) => (RAISED.lerp(TRACK, light), TEXT),
     };
-    let down = if response.pressed { 1.0 } else { 0.0 };
-    let place = Rect::new(area.min.x, area.min.y + down, area.size().x, area.size().y);
-    ui.fill(place, 10.0, colour);
-    let weight = if main {
-        Weight::SemiBold
-    } else {
-        Weight::Medium
-    };
-    let style = Style::new(14.5, weight, text_colour);
-    let (middle, width) = (place.centre(), area.size().x);
+    ui.fill(area, RADIUS + 1.0, colour);
+    let style = Style::new(15.0, text_colour);
+    let (middle, width) = (area.centre(), area.size().x);
     ui.text(text, middle.x, middle.y, Align::Centre, width, style);
     response.clicked
 }
@@ -123,8 +118,8 @@ pub fn slider(
     width: f32,
     part: Option<f32>,
 ) -> Option<f32> {
-    let track = Rect::new(x, y - 2.0, width, 4.0);
-    ui.fill(track, 2.0, SEGMENT);
+    let track = Rect::new(x, y - 1.5, width, 3.0);
+    ui.fill(track, 1.5, TRACK);
     let part = part?;
     let area = Rect {
         min: track.min - Vec2::new(8.0, 12.0),
@@ -133,8 +128,9 @@ pub fn slider(
     let response = ui.button(area);
     let light = light(ui, name, Vec2::ZERO, response);
     let end = x + part * width;
-    ui.fill(Rect::new(x, y - 2.0, end - x, 4.0), 2.0, TEXT);
-    let radius = 7.0 + 1.5 * light;
+    let filled = Rect::new(x, y - 1.5, end - x, 3.0);
+    ui.fill(filled, 1.5, MUTED.lerp(TEXT, 0.4));
+    let radius = 6.0 + light;
     let thumb = Rect::new(end - radius, y - radius, 2.0 * radius, 2.0 * radius);
     ui.fill(thumb, radius, TEXT);
 
@@ -186,30 +182,32 @@ pub fn timeline(
     let response = ui.button(area);
     let [start, end] = ends.map(|part| x + part * width);
     let now = (x + now * width).clamp(start, end);
-    let line = |from: f32, to: f32| Rect::new(from, y - 2.0, to - from, 4.0);
-    ui.fill(line(x, x + width), 2.0, SEGMENT);
-    ui.fill(line(start, end), 2.0, FAINT);
-    ui.fill(line(start, now), 2.0, TEXT);
-
-    // It can be clicked anywhere, so it shows where it is under the mouse.
-    let is_dragged = matches!(grab, Some((Handle::Now, _)));
-    let light = ui.ease(
-        ("now", 0),
-        f32::from(response.hovered || response.pressed || is_dragged),
-    );
-    let radius = 6.0 * light;
-    let thumb = Rect::new(now - radius, y - radius, 2.0 * radius, 2.0 * radius);
-    ui.fill(thumb, radius, TEXT);
+    let line = |from: f32, to: f32| Rect::new(from, y - 1.0, to - from, 2.0);
+    ui.fill(line(x, x + width), 0.0, RAISED);
+    ui.fill(line(start, end), 0.0, FAINT);
+    ui.fill(line(start, now), 0.0, TEXT);
 
     let over = ui.mouse.position.filter(|_| response.hovered);
     let near = over.map(|mouse| handle_at(mouse.x, [start, end]));
     for (which, middle) in [(Handle::Start, start), (Handle::End, end)] {
         let on = near == Some(which) || grab.is_some_and(|(held, _)| held == which);
         let id = usize::from(which == Handle::End);
-        let half_width = 3.0 + ui.ease(("end", id), f32::from(on));
-        let bar = Rect::new(middle - half_width, y - 9.0, 2.0 * half_width, 18.0);
-        ui.fill(bar, 3.0, TEXT);
+        let light = ui.ease(("end", id), f32::from(on));
+        let half = Vec2::new(1.5 + 0.5 * light, 6.0 + 2.0 * light);
+        let middle = Vec2::new(middle, y);
+        let bar = Rect {
+            min: middle - half,
+            max: middle + half,
+        };
+        ui.fill(bar, 0.0, MUTED.lerp(TEXT, light));
     }
+
+    // It can be clicked anywhere, so it stands out more under the mouse.
+    let is_dragged = matches!(grab, Some((Handle::Now, _)));
+    let is_lit = near == Some(Handle::Now) || is_dragged;
+    let radius = 6.0 + ui.ease(("now", 0), f32::from(is_lit));
+    let thumb = Rect::new(now - radius, y - radius, 2.0 * radius, 2.0 * radius);
+    ui.fill(thumb, radius, TEXT);
     let (which, to) = drag(&ui.mouse, area, [start, end], grab)?;
     Some((which, ((to - x) / width).clamp(0.0, 1.0)))
 }
@@ -250,46 +248,34 @@ fn drag(
     Some((which, to.x - offset))
 }
 
-/// A switch. It only shows whether it is on, as what is around it can usually be
-/// clicked too.
-pub fn switch(ui: &mut Ui, name: &'static str, x: f32, y: f32, on: bool) {
-    let on = ui.ease((name, 0), f32::from(on));
-    let area = Rect::new(x, y - 11.0, SWITCH_WIDTH, 22.0);
-    ui.fill(area, 11.0, SEGMENT.lerp(TEXT, on));
-    let thumb = Rect::new(x + 3.0 + 16.0 * on, y - 8.0, 16.0, 16.0);
-    ui.fill(thumb, 8.0, MUTED.lerp(BACKGROUND, on));
+/// A box that can be ticked, in the middle of the left of `area`. What is around
+/// it can usually be clicked too, so that is up to the caller. `colour` is what
+/// it is filled with if it is ticked.
+pub fn checkbox(ui: &mut Ui, area: Rect, size: f32, colour: Option<Vec4>, light: f32) {
+    let place = Rect::new(area.min.x, area.centre().y - size / 2.0, size, size);
+    let Some(colour) = colour else {
+        ui.fill(place, 3.0, FIELD.lerp(TRACK, light));
+        ui.outline(place, 3.0, FAINT.lerp(MUTED, light));
+        return;
+    };
+    ui.fill(place, 3.0, colour);
+    let at = |x: f32, y: f32| place.min + Vec2::new(x, y) * size;
+    let corner = at(0.42, 0.72);
+    for end in [at(0.22, 0.52), at(0.78, 0.3)] {
+        ui.line(corner, end, size * 0.13, BACKGROUND);
+    }
 }
 
-/// Something that can be turned on or off, next to others. Returns how wide it
-/// is, or `None` if there isn't room for it before `right`.
-pub fn chip(
-    ui: &mut Ui,
-    name: &str,
-    id: usize,
-    corner: Vec2,
-    right: f32,
-    on: bool,
-) -> Option<(f32, Response)> {
-    const STYLE: Style = Style::new(12.0, Weight::Medium, TEXT);
-    let width = ui.width(name, STYLE) + 22.0;
-    if corner.x + width > right {
-        return None;
-    }
-    let area = Rect::new(corner.x, corner.y, width, 30.0);
+/// A box to tick along with its name. Returns what the mouse is doing to them.
+pub fn option(ui: &mut Ui, name: &str, id: usize, area: Rect, on: bool) -> Response {
     let response = ui.button(area);
-    let light = ui.ease(
-        ("chip", id),
-        f32::from(response.hovered || response.pressed),
-    );
-    let on = ui.ease(("chip on", id), f32::from(on));
-    ui.fill(area, 8.0, RAISED.lerp(TEXT, on));
-    let style = Style {
-        colour: MUTED.lerp(TEXT, light).lerp(BACKGROUND, on),
-        ..STYLE
-    };
-    let middle = area.centre();
-    ui.text(name, middle.x, middle.y, Align::Centre, width, style);
-    Some((width, response))
+    let is_lit = response.hovered || response.pressed;
+    let light = ui.ease(("option", id), f32::from(is_lit));
+    checkbox(ui, area, BOX_SIZE, on.then_some(TEXT), light);
+    let left = area.min.x + BOX_SIZE + 9.0;
+    let (y, width) = (area.centre().y, area.max.x - left);
+    ui.text(name, left, y, Align::Left, width, VALUE);
+    response
 }
 
 /// Opens a menu. `open` is whether it is.
@@ -297,64 +283,61 @@ pub fn dropdown(ui: &mut Ui, area: Rect, id: usize, chosen: &str, open: bool) ->
     let response = ui.button(area);
     let on = open || response.hovered || response.pressed;
     let light = ui.ease(("dropdown", id), f32::from(on));
-    ui.fill(area, 8.0, RAISED.lerp(SEGMENT, light));
+    ui.fill(area, RADIUS, FIELD.lerp(RAISED, light));
     let y = area.centre().y;
-    let width = area.size().x - 40.0;
-    ui.text(chosen, area.min.x + 12.0, y, Align::Left, width, VALUE);
-    let style = Style::new(8.0, Weight::Regular, FAINT.lerp(TEXT, light));
-    ui.text("▼", area.max.x - 12.0, y, Align::Right, 12.0, style);
+    let width = area.size().x - 36.0;
+    ui.text(chosen, area.min.x + 10.0, y, Align::Left, width, VALUE);
+    let tip = Vec2::new(area.max.x - 13.0, y + 2.5);
+    for side in [-4.0, 4.0] {
+        ui.line(
+            tip,
+            tip + Vec2::new(side, -4.0),
+            1.8,
+            MUTED.lerp(TEXT, light),
+        );
+    }
     response.clicked
 }
 
-/// A few choices next to each other. Returns one that is clicked, even if it is
-/// chosen already.
-pub fn segments(
+/// A few choices, each in its own place. Returns one that is clicked, even if it
+/// is chosen already.
+pub fn choices<'a>(
     ui: &mut Ui,
     name: &'static str,
-    area: Rect,
-    choices: &[&str],
+    choices: impl IntoIterator<Item = (Rect, &'a str)>,
     chosen: Option<usize>,
 ) -> Option<usize> {
-    ui.fill(area, 9.0, TRACK);
-    ui.outline(area, 9.0, BORDER);
-    let inside = area.shrink(3.0);
-    let width = inside.size().x / choices.len() as f32;
-    let place = |i: f32| {
-        Rect::new(
-            inside.min.x + i * width,
-            inside.min.y,
-            width,
-            inside.size().y,
-        )
-    };
-    if let Some(chosen) = chosen {
-        let position = ui.ease((name, usize::MAX), chosen as f32);
-        ui.fill(place(position), 7.0, SEGMENT);
-    }
     let mut clicked = None;
-    for (i, choice) in choices.iter().enumerate() {
-        let area = place(i as f32);
+    for (i, (area, choice)) in choices.into_iter().enumerate() {
         let response = ui.button(area);
         if response.clicked {
             clicked = Some(i);
         }
-        let on = Some(i) == chosen || response.hovered || response.pressed;
+        let is_chosen = Some(i) == chosen;
+        if is_chosen {
+            ui.fill(area, RADIUS, RAISED);
+        }
+        let on = is_chosen || response.hovered || response.pressed;
         let light = ui.ease((name, i), f32::from(on));
         let style = Style {
             colour: MUTED.lerp(TEXT, light),
             ..LABEL
         };
-        let middle = area.centre();
-        ui.text(
-            choice,
-            middle.x,
-            middle.y,
-            Align::Centre,
-            width - 6.0,
-            style,
-        );
+        let (middle, width) = (area.centre(), area.size().x);
+        ui.text(choice, middle.x, middle.y, Align::Centre, width, style);
     }
     clicked
+}
+
+/// Something in a list that goes all the way across. Returns how lit up it is.
+pub fn row(ui: &mut Ui, id: crate::ui::Id, area: Rect, chosen: bool, response: Response) -> f32 {
+    let light = ui.ease(id, f32::from(response.hovered || response.pressed));
+    if chosen {
+        ui.fill(area, 0.0, RAISED);
+    } else {
+        ui.fill(area, 0.0, HOVER.with_w(HOVER.w * light));
+    }
+    light
 }
 
 #[cfg(test)]

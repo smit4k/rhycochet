@@ -1,6 +1,7 @@
 //! Several players on the same map, who drop out until one is left.
 
 use std::cmp::Ordering;
+use std::sync::Arc;
 
 use clap::ValueEnum;
 
@@ -38,8 +39,11 @@ pub struct Player {
     /// What they played it with.
     pub mods: Mods,
     pub speed: f32,
-    /// The map's rating at that speed, or 0 if it isn't known.
-    pub stars: f64,
+    /// The map's rating at its normal speed for only the part up to each note,
+    /// starting with none of them.
+    pub ratings: Arc<[f64]>,
+    /// How many notes there were before the first in the results.
+    pub skipped: usize,
     pub results: Results,
     /// When their replay ends because they failed.
     pub failed_ms: Option<f64>,
@@ -52,15 +56,27 @@ impl Player {
         self.out_ms.is_some_and(|out_ms| out_ms <= time_ms)
     }
 
-    /// How they are doing, which stays the same after they are out.
-    pub fn tally(&self, time_ms: f64) -> Tally {
-        self.results
-            .at(self.out_ms.map_or(time_ms, |out_ms| out_ms.min(time_ms)))
+    fn has_failed(&self, time_ms: f64) -> bool {
+        self.failed_ms.is_some_and(|failed_ms| failed_ms <= time_ms)
     }
 
-    /// What the play is worth if it goes on like this.
+    /// How they are doing. They still play on after they are out.
+    pub fn tally(&self, time_ms: f64) -> Tally {
+        self.results.at(time_ms)
+    }
+
+    /// How many points it is worth so far, as if the map ended there. After the
+    /// last note this is what the game gives them.
     pub fn points(&self, tally: &Tally) -> u64 {
-        points(self.stars, tally.accuracy().unwrap_or(1.0))
+        let outcomes = self.results.outcomes().iter();
+        let before = outcomes.take_while(|&&outcome| outcome == Outcome::NotPlayed);
+        let notes = match tally.judged() {
+            0 => 0,
+            judged => self.skipped + before.count() + judged,
+        };
+        let rating = self.ratings.get(notes).or(self.ratings.last());
+        let stars = rating.copied().unwrap_or(0.0) * f64::from(self.speed);
+        points(stars, tally.accuracy().unwrap_or(1.0))
     }
 }
 
@@ -109,13 +125,19 @@ pub fn knock_out(players: &mut [Player], rule: Rule) {
     }
 }
 
-/// Who is doing best, as indices. Those who are out come after those who
-/// aren't, with the last to go out first.
+/// Who is doing best, as indices. Being out doesn't change that, so that it ends
+/// up like the game's own leaderboards. Those who failed aren't on those, so they
+/// come after everyone else, with the last to fail first.
 pub fn standings(players: &[Player], ranking: Ranking, time_ms: f64) -> Vec<usize> {
     // Players hit notes at slightly different times. Until everyone has had the
     // same ones, comparing them would make them swap places all the time.
-    let left = players.iter().filter(|player| !player.is_out(time_ms));
-    let count = left.map(|player| player.tally(time_ms).judged()).min();
+    let playing = players.iter().filter_map(|player| {
+        let judged = player.tally(time_ms).judged();
+        let is_done =
+            player.has_failed(time_ms) || judged == player.results.after(usize::MAX).judged();
+        (!is_done).then_some(judged)
+    });
+    let count = playing.min();
     let count = count.unwrap_or(usize::MAX);
     let worth: Vec<_> = players
         .iter()
@@ -135,10 +157,10 @@ pub fn standings(players: &[Player], ranking: Ranking, time_ms: f64) -> Vec<usiz
         .collect();
     let mut order: Vec<_> = (0..players.len()).collect();
     order.sort_by(|&a, &b| {
-        let out_ms = |i: usize| {
+        let failed_ms = |i: usize| {
             let player: &Player = &players[i];
-            let out_ms = player.out_ms.filter(|_| player.is_out(time_ms));
-            out_ms.unwrap_or(f64::INFINITY)
+            let failed_ms = player.failed_ms.filter(|_| player.has_failed(time_ms));
+            failed_ms.unwrap_or(f64::INFINITY)
         };
         let pairs = worth[b].iter().zip(&worth[a]);
         let mut by_worth = pairs.map(|(b, a)| b.total_cmp(a));
@@ -147,7 +169,8 @@ pub fn standings(players: &[Player], ranking: Ranking, time_ms: f64) -> Vec<usiz
                 .find(|order| order.is_ne())
                 .unwrap_or(Ordering::Equal)
         };
-        out_ms(b).total_cmp(&out_ms(a)).then_with(by_worth)
+        let by_failing = failed_ms(b).total_cmp(&failed_ms(a));
+        by_failing.then_with(by_worth)
     });
     order
 }
@@ -172,7 +195,8 @@ mod tests {
                 name: String::new(),
                 mods: Mods::default(),
                 speed: 1.0,
-                stars: 5.0,
+                ratings: vec![5.0; notes.len() + 1].into(),
+                skipped: 0,
                 results: Results::new(outcomes.collect()),
                 failed_ms: notes.find('-').map(|i| i as f64 * 100.0 - 40.0),
                 out_ms: None,
@@ -188,16 +212,26 @@ mod tests {
     }
 
     #[test]
-    fn players_who_are_out_come_last() {
-        let players = players(&["hmmh", "hhhm", "hhhh"], Rule::MaxCombo);
+    fn players_who_are_out_are_still_ranked() {
+        let players = players(&["hmmh", "hhhm", "hmhh"], Rule::MaxCombo);
         assert_eq!(outs(&players), [Some(155.0), Some(355.0), None]);
+        // The first two haven't had as many of the notes yet.
         assert_eq!(standings(&players, Ranking::Rp, 154.0), [0, 1, 2]);
-        assert_eq!(standings(&players, Ranking::Rp, 155.0), [1, 2, 0]);
-        assert_eq!(standings(&players, Ranking::Rp, 355.0), [2, 1, 0]);
+        assert_eq!(standings(&players, Ranking::Rp, 355.0), [1, 2, 0]);
+        assert!(players[1].is_out(355.0) && !players[2].is_out(355.0));
+        assert_eq!(players[0].tally(1000.0).judged(), 4);
+    }
 
-        // Nothing that happens afterwards counts.
-        assert_eq!(players[0].tally(1000.0).judged(), 2);
-        assert_eq!(players[2].tally(1000.0).judged(), 4);
+    #[test]
+    fn points_build_up_with_the_map() {
+        let mut player = players(&["-hhmh"], Rule::Never).remove(0);
+        player.ratings = Arc::new([0.0, 1.0, 1.0, 2.0, 3.0, 4.0, 5.0]);
+        player.skipped = 1;
+        let points = |time_ms| player.points(&player.tally(time_ms));
+        assert_eq!(points(0.0), 0);
+        assert_eq!(points(100.0), super::points(2.0, 1.0));
+        assert_eq!(points(200.0), super::points(3.0, 1.0));
+        assert_eq!(points(1000.0), super::points(5.0, 0.75));
     }
 
     #[test]
@@ -222,15 +256,15 @@ mod tests {
         // The first has the longest combo, and the last is the fastest.
         let mut players = players(&["mmhhhhhh", "hhhmhhhh", "hmhhmhmh"], Rule::Never);
         let order = |players: &[Player], ranking| standings(players, ranking, 1000.0);
-        players[0].stars = 3.0;
-        players[2].stars = 12.0;
+        players[0].speed = 0.6;
+        players[2].speed = 2.0;
         assert_eq!(order(&players, Rp), [2, 1, 0]);
         assert_eq!(order(&players, Accuracy), [1, 0, 2]);
         assert_eq!(order(&players, Score), [0, 1, 2]);
 
         // Without a rating nobody gets any points.
         for player in &mut players {
-            player.stars = 0.0;
+            player.ratings = Arc::new([]);
         }
         assert_eq!(order(&players, Rp), [1, 0, 2]);
     }

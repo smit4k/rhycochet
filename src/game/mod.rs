@@ -7,14 +7,24 @@ mod skin;
 
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use glam::Vec3;
+use rusqlite::{Connection, OpenFlags};
 
 use crate::audio::{Sound, Sounds};
 
 pub use files::GameFiles;
 pub use profile::data_folder;
 pub use profile::{BackgroundImage, Cursor, Fit, Placement, Profile, Rays, Trail};
+
+/// The game's maps and scores. They are never changed, as they belong to it.
+pub fn database() -> Result<Connection> {
+    let folder = data_folder().context("could not find Rhythia's data folder")?;
+    let path = folder.join("rhythia.db");
+    ensure!(path.is_file(), "could not find Rhythia's maps and scores");
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    Connection::open_with_flags(path, flags).context("could not open Rhythia's maps and scores")
+}
 
 /// Everything that decides how the game looks for a particular player.
 pub struct Game {

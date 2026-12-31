@@ -18,6 +18,7 @@ use crate::judge::{Cue, Grade, Results, Ring, Tally, points};
 use crate::knockout::{Player, Ranking, Rule, knock_out};
 use crate::map::Note;
 use crate::replay::Replay;
+use crate::stars;
 
 /// How far the camera is from where notes are hit.
 const CAMERA_DISTANCE: f32 = 3.311;
@@ -450,6 +451,12 @@ fn watch(
     let changes = &performance.changes;
     let replays = &performance.replays;
     let mut unmatched = Vec::new();
+    // Only knockouts need these.
+    let ratings: Arc<[f64]> = match replays.len() {
+        0 | 1 => Arc::default(),
+        _ => stars::live(notes, star_rating).into(),
+    };
+    let skipped = notes.partition_point(|note| note.time_ms < changes.start_ms);
     let players = replays.iter().map(|replay| {
         let name = replay.player.clone();
         let (results, hits) = replay.results(notes, changes);
@@ -463,7 +470,8 @@ fn watch(
             name,
             mods: replay.mods,
             speed: replay.speed,
-            stars: star_rating * f64::from(replay.speed),
+            ratings: ratings.clone(),
+            skipped,
             results,
             failed_ms: replay.failed_ms.map(|_| end_ms),
             out_ms: None,

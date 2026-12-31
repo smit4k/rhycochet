@@ -17,6 +17,7 @@ pub mod replay;
 pub mod settings;
 #[cfg(windows)]
 mod splash;
+mod stars;
 mod ui;
 
 pub use launcher::saved_recording;

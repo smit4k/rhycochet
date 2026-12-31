@@ -40,7 +40,10 @@ const MARGIN: f32 = 0.5;
 /// Where columns are from there.
 const GRADE_CENTRE: f32 = 5.2;
 const NAME_LEFT: f32 = 6.1;
-const COMBO_RIGHT: f32 = 5.8;
+const COMBO_RIGHT: f32 = 6.2;
+/// The RP is after the accuracy, and moves the grade and name by this much.
+const RP_WIDTH: f32 = 4.4;
+const RP_RIGHT: f32 = 8.5;
 /// The grades have some space around them in their images.
 const GRADE_SIZE: Vec2 = Vec2::new(1.39, 1.29);
 const OUT_OPACITY: f32 = 0.3;
@@ -160,12 +163,21 @@ pub fn add_list(
         let accuracy = format!("{:.2}%", (accuracy * 10_000.0).floor() / 100.0);
         let position = from_left(0.0);
         write(frame, writer, plane, &accuracy, position, 0.0, size, white);
+        // Maps without a rating have no RP.
+        let is_rated = player.ratings.last().is_some_and(|&stars| stars > 0.0);
+        let moved = if is_rated { RP_WIDTH } else { 0.0 };
+        if is_rated {
+            let points = counting(player, time_ms, |tally| player.points(tally));
+            let points = format!("{} RP", with_commas(points));
+            let position = from_left(RP_RIGHT);
+            write(frame, writer, plane, &points, position, 1.0, size, white);
+        }
         if let Some(grade) = tally.grade() {
-            let (centre, size) = (from_left(GRADE_CENTRE), GRADE_SIZE * size);
+            let (centre, size) = (from_left(moved + GRADE_CENTRE), GRADE_SIZE * size);
             frame.image(Image::Grade(grade), plane, centre, size, white);
         }
         let colour = bright(own_colour).extend(opacity);
-        let position = from_left(NAME_LEFT);
+        let position = from_left(moved + NAME_LEFT);
         let name = &player.name;
         write(frame, writer, plane, name, position, 0.0, size, colour);
         let mods = describe(player.mods, player.speed);
@@ -181,16 +193,9 @@ pub fn add_list(
         let combo = format!("{}x", tally.combo);
         let position = from_right(COMBO_RIGHT);
         write(frame, writer, plane, &combo, position, 1.0, size, white);
-        // The accuracy is there already, and maps without a rating have no RP.
-        let worth = match ranking {
-            Ranking::Rp if player.stars > 0.0 => {
-                let points = counting(player, time_ms, |tally| player.points(tally));
-                format!("{} RP", with_commas(points))
-            }
-            _ => with_commas(counting(player, time_ms, |tally| tally.score)),
-        };
+        let score = with_commas(counting(player, time_ms, |tally| tally.score));
         let position = from_right(0.0);
-        write(frame, writer, plane, &worth, position, 1.0, size, white);
+        write(frame, writer, plane, &score, position, 1.0, size, white);
     }
 }
 
@@ -265,6 +270,8 @@ fn places(players: &[Player], ranking: Ranking, time_ms: f64) -> Vec<f32> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::judge::{Outcome, Results};
     use crate::knockout::{Rule, knock_out};
@@ -274,7 +281,8 @@ mod tests {
             name: String::new(),
             mods: Mods::default(),
             speed: 1.0,
-            stars: 5.0,
+            ratings: Arc::new([0.0, 5.0]),
+            skipped: 0,
             results: Results::new(vec![outcome]),
             failed_ms: None,
             out_ms: None,

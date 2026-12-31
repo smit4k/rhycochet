@@ -1,9 +1,12 @@
 //! The maps that can be chosen from.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use crate::game::data_folder;
+use anyhow::Result;
+
+use crate::game::{data_folder, database};
 use crate::map::{Map, describe};
 
 /// Enough about a map to list it.
@@ -15,7 +18,7 @@ pub struct Entry {
     /// From 1 for the easiest to 5, or 0 if it isn't known.
     pub difficulty: u8,
     pub difficulty_name: String,
-    /// Not known for maps that aren't from the game's library.
+    /// Not known for some maps that were opened a long time ago.
     pub star_rating: Option<f64>,
     pub length_ms: u32,
 }
@@ -28,7 +31,7 @@ impl Entry {
             mappers: map.mappers.join(", "),
             difficulty: map.difficulty,
             difficulty_name: map.difficulty_name.clone(),
-            star_rating: None,
+            star_rating: Some(map.star_rating),
             length_ms: map.notes.last().map_or(0, |note| note.time_ms),
         }
     }
@@ -46,25 +49,54 @@ impl Entry {
 /// left out.
 pub fn game_maps() -> Vec<Entry> {
     let files = data_folder().and_then(|folder| std::fs::read_dir(folder.join("cache/maps")).ok());
+    let ratings = ratings_of(None);
     let mut entries: Vec<_> = files
         .into_iter()
         .flatten()
         .filter_map(|file| {
             let path = file.ok()?.path();
             let map = describe(&std::fs::read(&path).ok()?).ok()?;
+            let rating = ratings.get(path.file_name()?);
             Some(Entry {
+                star_rating: Some(rating.copied().unwrap_or(map.star_rating)),
                 path,
                 title: map.title,
                 mappers: map.mappers.join(", "),
                 difficulty: map.difficulty,
                 difficulty_name: map.difficulty_name,
-                star_rating: Some(map.star_rating),
                 length_ms: map.length_ms,
             })
         })
         .collect();
     sort(&mut entries);
     entries
+}
+
+/// The ratings that the game has now for the maps in its library, or for only
+/// one of them, by the names of their files. There are none if it can't be read.
+pub fn ratings_of(map: Option<&Path>) -> HashMap<OsString, f64> {
+    let read = || -> Result<_> {
+        let name = match map {
+            Some(path) if !is_in_library(path) => return Ok(HashMap::new()),
+            Some(path) => path.file_name().unwrap_or_default().to_string_lossy(),
+            None => "".into(),
+        };
+        let database = database()?;
+        let mut query = database.prepare(
+            "SELECT Path, StarRating FROM Maps WHERE StarRating > 0 AND Path LIKE '%' || ?",
+        )?;
+        let rows = query.query_map([name], |row| {
+            let path: String = row.get(0)?;
+            let name = Path::new(&path).file_name().unwrap_or_default().to_owned();
+            Ok((name, row.get(1)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    };
+    read().unwrap_or_default()
+}
+
+fn is_in_library(path: &Path) -> bool {
+    data_folder().is_some_and(|folder| path.parent() == Some(&folder.join("cache/maps")))
 }
 
 fn sort(entries: &mut [Entry]) {

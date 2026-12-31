@@ -6,11 +6,11 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
 use glam::Vec2;
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension};
 
 use crate::changes::{Changes, Mod, Mods};
 use crate::dance::Mover;
-use crate::game::data_folder;
+use crate::game::{data_folder, database};
 use crate::judge::Results;
 use crate::map::Note;
 
@@ -45,7 +45,7 @@ pub struct ScoreMap {
 
 /// Lists scores that have a replay, newest first.
 pub fn scores() -> Result<Vec<Score>> {
-    scores_in(&open()?)
+    scores_in(&database()?)
 }
 
 const SCORES: &str = "
@@ -104,15 +104,6 @@ pub fn is_replay(path: &Path) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("rhr"))
 }
 
-/// It is never changed, as it belongs to the game.
-fn open() -> Result<Connection> {
-    let folder = data_folder().context("could not find Rhythia's data folder")?;
-    let path = folder.join("rhythia.db");
-    ensure!(path.is_file(), "could not find Rhythia's maps and scores");
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    Connection::open_with_flags(path, flags).context("could not open Rhythia's maps and scores")
-}
-
 /// How somebody played a map. Times are how far into the map it was, whatever
 /// its speed.
 #[derive(Clone, Debug, PartialEq)]
@@ -149,7 +140,7 @@ impl Replay {
     /// Loads the replay of a score.
     pub fn load(score: i64) -> Result<Self> {
         let query = "SELECT Replay FROM Scores WHERE Id = ?1";
-        let bytes: Option<Option<Vec<u8>>> = open()?
+        let bytes: Option<Option<Vec<u8>>> = database()?
             .query_row(query, [score], |row| row.get(0))
             .optional()?;
         let bytes = bytes.with_context(|| format!("there is no score {score}"))?;
@@ -165,7 +156,7 @@ impl Replay {
 
     /// Finds its map in the game's library.
     pub fn map(&self) -> Result<PathBuf> {
-        let path = self.map_in(&open()?, &data_folder().unwrap_or_default())?;
+        let path = self.map_in(&database()?, &data_folder().unwrap_or_default())?;
         path.with_context(|| {
             let id = &self.map_id;
             format!("this replay's map isn't in Rhythia's library: {id}")

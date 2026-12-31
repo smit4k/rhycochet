@@ -96,7 +96,7 @@ impl Saved {
                         mappers: text("mappers"),
                         difficulty: entry["difficulty"].as_u64().unwrap_or(0) as u8,
                         difficulty_name: text("difficulty_name"),
-                        star_rating: None,
+                        star_rating: entry["star_rating"].as_f64(),
                         length_ms: entry["length_ms"].as_u64().unwrap_or(0) as u32,
                     })
                 })
@@ -139,6 +139,7 @@ impl Saved {
                     "mappers": entry.mappers,
                     "difficulty": entry.difficulty,
                     "difficulty_name": entry.difficulty_name,
+                    "star_rating": entry.star_rating,
                     "length_ms": entry.length_ms,
                 })
             })
@@ -227,7 +228,7 @@ mod tests {
             mappers: String::new(),
             difficulty: 3,
             difficulty_name: "Hard".to_owned(),
-            star_rating: None,
+            star_rating: Some(4.5),
             length_ms: 5,
         }
     }

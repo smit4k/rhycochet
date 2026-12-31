@@ -8,6 +8,8 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use glam::Vec2;
 
+use crate::{library, stars};
+
 pub use rhc::parse_description as describe;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -31,7 +33,7 @@ pub struct Map {
     pub difficulty: u8,
     /// The mapper's own name for the difficulty, or else the standard one.
     pub difficulty_name: String,
-    /// The game's rating, or 0 if it isn't known.
+    /// The game's rating, or else the one that it would give it.
     pub star_rating: f64,
     /// Sorted by time. Notes at the same time keep their order in the file.
     pub notes: Vec<Note>,
@@ -43,12 +45,16 @@ impl Map {
     pub fn load(path: &Path) -> Result<Self> {
         let bytes =
             std::fs::read(path).with_context(|| format!("could not read {}", path.display()))?;
-        if bytes.starts_with(rhc::SIGNATURE) {
+        let mut map = if bytes.starts_with(rhc::SIGNATURE) {
             Self::from_library(path, &bytes)
         } else {
             Self::from_sspm(&bytes)
         }
-        .with_context(|| format!("could not parse {}", path.display()))
+        .with_context(|| format!("could not parse {}", path.display()))?;
+        // Those in files are from before the game last changed how it does it.
+        let known = library::ratings_of(Some(path)).into_values().next();
+        map.star_rating = known.unwrap_or_else(|| stars::rate(&map.notes));
+        Ok(map)
     }
 
     /// Loads a map from the game's library, which is at `cache/maps` in its

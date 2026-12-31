@@ -326,19 +326,26 @@ impl Launcher {
             _ => None,
         };
         if let Some((text, colour)) = note {
+            const LINE_HEIGHT: f32 = 16.0;
             let style = Style::new(11.0, Weight::Regular, colour);
             let max_width = area.size().x - 2.0 * PADDING - 16.0;
-            let width = ui.width(&text, style).min(max_width) + 16.0;
+            let lines: Vec<_> = text.lines().collect();
+            let widths = lines.iter().map(|line| ui.width(line, style));
+            let width = widths.fold(0.0, f32::max).min(max_width) + 16.0;
+            let height = 24.0 + LINE_HEIGHT * lines.len().saturating_sub(1) as f32;
             let left = area.min.x + PADDING;
-            let mut back = Rect::new(left, bottom - 36.0, width, 24.0);
-            let y = back.centre().y;
+            let mut back = Rect::new(left, bottom - 12.0 - height, width, height);
+            let y = back.min.y + 12.0;
             let button = "Find ffmpeg.exe";
             let offers_ffmpeg = self.needs_ffmpeg && self.error.is_none();
             if offers_ffmpeg {
                 back.max.x += ui.width(button, SMALL) + 16.0;
             }
             ui.fill(back, 6.0, PANEL.with_w(0.85));
-            ui.text(&text, left + 8.0, y, Align::Left, max_width, style);
+            for (i, line) in lines.iter().enumerate() {
+                let y = y + LINE_HEIGHT * i as f32;
+                ui.text(line, left + 8.0, y, Align::Left, max_width, style);
+            }
             if offers_ffmpeg && text_button(ui, button, left + width + 8.0, y) {
                 action = Some(Action::Pick(Pick::Ffmpeg));
             }

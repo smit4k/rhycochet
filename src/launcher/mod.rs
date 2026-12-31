@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Sender, channel};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use clap::ValueEnum;
 use glam::Vec2;
 use winit::event_loop::EventLoopProxy;
@@ -749,15 +749,16 @@ impl Launcher {
     fn open(&mut self, paths: &[PathBuf]) {
         let (replays, maps): (Vec<_>, Vec<_>) =
             paths.iter().partition(|path| replay::is_replay(path));
-        let mut result = Ok(());
+        let mut errors = Vec::new();
         for map in maps {
-            result = result.and(self.open_map(map));
+            errors.extend(self.open_map(map).err());
         }
         if !replays.is_empty() {
-            result = result.and(self.open_replays(&replays));
+            errors.extend(self.open_replays(&replays).err());
         }
-        if let Err(error) = result {
-            self.show_error(&error);
+        if !errors.is_empty() {
+            let errors: Vec<_> = errors.iter().map(|error| format!("{error:#}")).collect();
+            self.error = Some(errors.join("\n"));
         }
     }
 
@@ -774,25 +775,30 @@ impl Launcher {
         Ok(())
     }
 
-    /// Shows replays on their map, which has to be one that the player has.
+    /// Shows replays on their map, which has to be one that the player has. Any
+    /// that can't be opened are left out, and the error says which.
     fn open_replays(&mut self, paths: &[&PathBuf]) -> Result<()> {
+        let mut failed = Vec::new();
         let mut replays = Vec::new();
         for path in paths {
-            replays.push(Replay::read(path)?);
-        }
-        let (replays, others) = Replay::on_one_map(replays);
-        let replay = replays.first().context("there is no replay to watch")?;
-        let selected = self.selected.as_ref();
-        // It might only be selected, and not in the game's library.
-        let is_selected = selected
-            .is_some_and(|selected| !replay.map_id.is_empty() && selected.map.id == replay.map_id);
-        match replay.map() {
-            Ok(map) if selected.is_none_or(|selected| selected.entry.path != map) => {
-                self.open_map(&map)?;
+            match Replay::read(path) {
+                Ok(replay) => replays.push((path, replay)),
+                Err(error) => failed.push((file_name(path), error)),
             }
-            Err(error) if !is_selected => return Err(error),
-            _ => {}
         }
+        // The first with a map that can be shown decides which map it is.
+        let mut replays = replays.into_iter();
+        let first = loop {
+            let Some((path, replay)) = replays.next() else {
+                bail!(describe_failed(&failed));
+            };
+            match self.select_map_of(&replay) {
+                Ok(()) => break replay,
+                Err(error) => failed.push((file_name(path), error)),
+            }
+        };
+        let rest = replays.map(|(_, replay)| replay);
+        let (replays, others) = Replay::on_one_map(std::iter::once(first).chain(rest).collect());
         let selected = self.selected.as_mut().context("no map is selected")?;
         let opened = &mut selected.opened;
         let mut watched = Vec::new();
@@ -810,12 +816,36 @@ impl Launcher {
         let left_out = watched.len().saturating_sub(MAX_PLAYERS);
         watched.truncate(MAX_PLAYERS);
         self.watch(watched)?;
-        ensure!(
-            left_out == 0,
-            "a knockout can have up to {MAX_PLAYERS} players, so {left_out} were left out"
-        );
-        ensure!(others == 0, "left out replays on other maps ({others})");
+        // There could already be something to say about how they are shown.
+        let mut notices: Vec<_> = self.error.take().into_iter().collect();
+        if left_out > 0 {
+            notices.push(format!(
+                "a knockout can have up to {MAX_PLAYERS} players, so {left_out} were left out"
+            ));
+        }
+        if others > 0 {
+            notices.push(format!("left out replays on other maps ({others})"));
+        }
+        if !failed.is_empty() {
+            notices.push(describe_failed(&failed));
+        }
+        ensure!(notices.is_empty(), notices.join("\n"));
         Ok(())
+    }
+
+    /// Selects the map that a replay is on, if it isn't already.
+    fn select_map_of(&mut self, replay: &Replay) -> Result<()> {
+        let selected = self.selected.as_ref();
+        // It might only be selected, and not in the game's library.
+        let is_selected = selected
+            .is_some_and(|selected| !replay.map_id.is_empty() && selected.map.id == replay.map_id);
+        match replay.map() {
+            Ok(map) if selected.is_none_or(|selected| selected.entry.path != map) => {
+                self.open_map(&map)
+            }
+            Err(error) if !is_selected => Err(error),
+            _ => Ok(()),
+        }
     }
 
     pub fn dropped(&mut self, path: PathBuf) {
@@ -1144,6 +1174,28 @@ impl Launcher {
     }
 }
 
+fn file_name(path: &Path) -> String {
+    let name = path.file_name().unwrap_or(path.as_os_str());
+    name.to_string_lossy().into_owned()
+}
+
+/// Says which replays couldn't be opened and why, with a line for each. If there
+/// are a lot then only some are named, as it is shown on top of the preview.
+fn describe_failed(failed: &[(String, anyhow::Error)]) -> String {
+    const MAX_NAMED: usize = 5;
+    let reason =
+        |(name, error): &(String, anyhow::Error)| format!("{name}: {}", error.root_cause());
+    if let [only] = failed {
+        return format!("could not open {}", reason(only));
+    }
+    let mut lines = vec![format!("could not open {} replays:", failed.len())];
+    lines.extend(failed.iter().take(MAX_NAMED).map(reason));
+    if failed.len() > MAX_NAMED {
+        lines.push(format!("and {} more", failed.len() - MAX_NAMED));
+    }
+    lines.join("\n")
+}
+
 /// The time that was `ms` ago, or now if that is in the future.
 fn ago(ms: f64) -> Instant {
     let now = Instant::now();
@@ -1209,4 +1261,24 @@ fn pick_file(pick: Pick, window: &Window, proxy: EventLoopProxy<Message>) {
             let _ = proxy.send_event(Message::Picked(pick, path));
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replays_that_failed_are_named() {
+        let failed = |count: usize| -> Vec<_> {
+            let error = || anyhow::anyhow!("too old").context("could not read the replay");
+            (1..=count).map(|i| (format!("{i}.rhr"), error())).collect()
+        };
+        assert_eq!(describe_failed(&failed(1)), "could not open 1.rhr: too old");
+        assert_eq!(
+            describe_failed(&failed(2)),
+            "could not open 2 replays:\n1.rhr: too old\n2.rhr: too old"
+        );
+        let many = describe_failed(&failed(8));
+        assert!(many.ends_with("5.rhr: too old\nand 3 more"), "{many}");
+    }
 }

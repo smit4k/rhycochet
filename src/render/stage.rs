@@ -120,6 +120,9 @@ pub struct Stage {
     mismatch: Option<String>,
     /// Whether to show what is around the playfield.
     pub show_hud: bool,
+    /// Whether background images are cut off instead of leaving part of the
+    /// screen empty because of its shape, unlike in the game.
+    pub is_preview: bool,
     length_ms: f64,
 }
 
@@ -510,6 +513,7 @@ impl Stage {
             players,
             mismatch,
             show_hud: true,
+            is_preview: false,
             length_ms,
         };
         if let [player] = &mut stage.players[..] {
@@ -797,7 +801,10 @@ impl Stage {
     /// `camera` is where the camera has moved to.
     fn add_backgrounds(&self, frame: &mut Frame, view: View, image_sizes: &[Vec2], camera: Vec2) {
         let half_height = (self.profile.camera_fov / 2.0).tan();
-        let screen = Vec2::new(half_height * view.width / view.height, half_height) * 2.0;
+        let mut screen = Vec2::new(half_height * view.width / view.height, half_height) * 2.0;
+        if self.is_preview {
+            screen = widescreen(screen);
+        }
         // Those in the world are in front of all those on the screen.
         for in_space in [false, true] {
             let images = self.profile.background_images.iter().zip(image_sizes);
@@ -1273,6 +1280,12 @@ const RAYS: [(f32, f32, f64); 11] = [
     (357.8, 2.58, 3220.0),
 ];
 
+/// The smallest area in the shape of most screens that covers another one.
+fn widescreen(area: Vec2) -> Vec2 {
+    const SHAPE: Vec2 = Vec2::new(16.0, 9.0);
+    SHAPE * (area / SHAPE).max_element()
+}
+
 /// How large to draw an image in a box, and which part of it, as the top left
 /// and bottom right corners.
 fn fit(fit: Fit, image: Vec2, area: Vec2) -> (Vec2, [Vec2; 2]) {
@@ -1360,6 +1373,14 @@ mod tests {
         assert_eq!(fit(Fit::Contain, image, area), (Vec2::new(1.0, 0.5), whole));
         let middle = [Vec2::new(0.25, 0.0), Vec2::new(0.75, 1.0)];
         assert_eq!(fit(Fit::Cover, image, area), (area, middle));
+    }
+
+    #[test]
+    fn previews_are_covered() {
+        let wide = Vec2::new(16.0, 9.0);
+        assert_eq!(widescreen(wide), wide);
+        assert_eq!(widescreen(Vec2::splat(9.0)), wide);
+        assert_eq!(widescreen(Vec2::new(16.0, 1.0)), wide);
     }
 
     fn stage(times_ms: &[u32], song_length_ms: f64) -> Stage {

@@ -1238,9 +1238,10 @@ impl Launcher {
     ) {
         // It repeats, leaving out any silence at the start.
         let time_ms = self.preview_ms();
-        let (Some(renderer), Some(stage)) = (&mut self.renderer, &self.stage) else {
+        let (Some(renderer), Some(stage)) = (&mut self.renderer, &mut self.stage) else {
             return;
         };
+        stage.is_preview = true;
         let texture = match self.preview.take() {
             Some(texture) if (texture.width(), texture.height()) == (width, height) => texture,
             _ => display.gpu.picture(width, height),
@@ -1256,10 +1257,11 @@ impl Launcher {
         self.play_when_ready = None;
         let song = self.song()?;
         let selected = self.selected.as_ref().context("no map is selected")?;
-        let scene = Scene {
+        let mut scene = Scene {
             stage: self.stage.take().context("there is nothing to show")?,
             renderer: self.renderer.take().context("there is nothing to show")?,
         };
+        scene.stage.is_preview = false;
         self.sound.stop();
         self.has_chosen = true;
         Ok((scene, song, selected.map.title.clone()))

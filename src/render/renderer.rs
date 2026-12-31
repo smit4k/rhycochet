@@ -27,6 +27,17 @@ pub struct Renderer {
     /// Remade whenever the size of the target changes.
     multisampled: Option<wgpu::Texture>,
     layers: Layers,
+    drawn: Drawn,
+}
+
+/// How much there was to draw in a frame.
+#[derive(Clone, Copy, Default)]
+pub struct Drawn {
+    pub calls: usize,
+    /// Other than those of trails.
+    pub vertices: usize,
+    /// The parts of trails that glow.
+    pub dots: usize,
 }
 
 /// For everything that can be in a frame.
@@ -288,7 +299,18 @@ impl Renderer {
             dots: DynamicBuffer::new(device),
             samples,
             multisampled: None,
+            drawn: Drawn::default(),
         })
+    }
+
+    /// How many samples each pixel has.
+    pub fn samples(&self) -> u32 {
+        self.samples
+    }
+
+    /// What was in the last frame.
+    pub fn drawn(&self) -> Drawn {
+        self.drawn
     }
 
     /// Draws one moment once `encoder` is submitted, which has to be before this
@@ -347,17 +369,28 @@ impl Renderer {
         let mut pass = begin_pass(encoder, view, resolve_target, background, store);
         self.draw_each(&mut pass, &self.pipelines, &frame.draws);
         drop(pass);
+        let mut calls = frame.draws.len() + frame.over.len();
         if !frame.glowing.is_empty() {
             let area = |draws: &[Draw]| screen_area(draws, &frame, &projection, size);
             let areas = frame.glowing.iter().map(|draws| area(draws));
             let areas: Vec<_> = areas.collect();
             self.draw_glowing(device, encoder, &target, size, &frame.glowing, &areas);
+            calls += frame.glowing.iter().map(Vec::len).sum::<usize>();
+            // Each is then added to the others, unless it is off the screen,
+            // and they are all put on top of the picture.
+            let on_screen = areas.iter().filter(|[_, _, w, h]| *w > 0 && *h > 0);
+            calls += on_screen.count() + 1;
         }
         if !frame.over.is_empty() {
             let store = wgpu::StoreOp::Store;
             let mut pass = begin_pass(encoder, &target, None, wgpu::LoadOp::Load, store);
             self.draw_each(&mut pass, &self.over, &frame.over);
         }
+        self.drawn = Drawn {
+            calls,
+            vertices: frame.vertices.len(),
+            dots: frame.dots.len(),
+        };
     }
 
     fn draw_each(&self, pass: &mut wgpu::RenderPass, pipelines: &Pipelines, draws: &[Draw]) {

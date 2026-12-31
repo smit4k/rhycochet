@@ -37,6 +37,7 @@ use crate::ui::theme::BACKGROUND;
 use crate::ui::{Rect, Ui};
 use panel::Tab;
 use saved::Saved;
+pub use view::title;
 use widgets::{Grab, Handle, Scroll};
 
 /// What the launcher was last set to.

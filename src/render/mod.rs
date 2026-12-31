@@ -12,7 +12,7 @@ mod stage;
 pub(crate) mod text;
 
 pub(crate) use players::colour as player_colour;
-pub use renderer::Renderer;
+pub use renderer::{Drawn, Renderer};
 pub use stage::{Performance, Stage};
 
 /// Everything needed to draw a map being played.

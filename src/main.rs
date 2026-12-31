@@ -38,7 +38,7 @@ enum Command {
         /// Only list scores on this map
         map: Option<PathBuf>,
     },
-    /// Play a map in a window (Esc to quit), with the graphics and audio settings
+    /// Play a map in a window (Esc to quit, F3 for debug view), with the graphics and audio settings
     /// from the launcher
     Play {
         #[command(flatten)]

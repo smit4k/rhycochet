@@ -837,9 +837,40 @@ impl Stage {
     }
 
     /// `copies` are where to repeat them.
+    /// How long notes can be seen for before they arrive.
+    fn approach_ms(&self) -> f32 {
+        self.profile.spawn_distance / self.profile.approach_rate * 1000.0
+    }
+
+    /// Those that have appeared and are still there, along with their index.
+    fn near_notes(&self, time_ms: f64) -> impl DoubleEndedIterator<Item = (usize, &Note)> {
+        let start = self
+            .notes
+            .partition_point(|n| f64::from(n.time_ms) <= time_ms - Results::LONGEST_LEFT_MS);
+        let end_ms = time_ms + f64::from(self.approach_ms());
+        let end = self
+            .notes
+            .partition_point(|n| f64::from(n.time_ms) < end_ms);
+        let notes = (start..end).zip(&self.notes[start..end]);
+        notes.filter(move |&(i, _)| self.results.is_left(i, time_ms))
+    }
+
+    /// How many notes are on their way, how many have been hit or missed, and
+    /// how many there are.
+    pub fn note_counts(&self, time_ms: f64) -> (usize, usize, usize) {
+        let near = self.near_notes(time_ms).count();
+        (near, self.results.at(time_ms).judged(), self.notes.len())
+    }
+
+    /// Where each cursor is, not counting mirror images.
+    pub fn cursors(&self, time_ms: f64) -> Vec<Vec2> {
+        let cursors = self.cursors.iter();
+        cursors.map(|c| c.path.position(time_ms)).collect()
+    }
+
     fn add_notes(&self, frame: &mut Frame, copies: &[Plane], time_ms: f64) {
         let profile = &self.profile;
-        let approach_ms = profile.spawn_distance / profile.approach_rate * 1000.0;
+        let approach_ms = self.approach_ms();
         let speed = profile.approach_rate * SPEED_SCALE / 1000.0;
         let mods = self.performance.changes.mods;
         let vanishes = if mods.has(Mod::Ghost) {
@@ -849,16 +880,7 @@ impl Stage {
         } else {
             None
         };
-        let start = self
-            .notes
-            .partition_point(|n| f64::from(n.time_ms) <= time_ms - Results::LONGEST_LEFT_MS);
-        let end = self
-            .notes
-            .partition_point(|n| f64::from(n.time_ms) < time_ms + f64::from(approach_ms));
-        for (i, note) in (start..end).zip(&self.notes[start..end]).rev() {
-            if !self.results.is_left(i, time_ms) {
-                continue;
-            }
+        for (i, note) in self.near_notes(time_ms).rev() {
             let time_left = (f64::from(note.time_ms) - time_ms) as f32;
             let fade_ms = (approach_ms * profile.fade_length).max(1e-3);
             let mut opacity = ((approach_ms - time_left) / fade_ms).min(1.0);
@@ -1379,6 +1401,15 @@ mod tests {
         quads
             .map(|v| (-v[0].position[2], v[0].colour[3], v[0].colour[0]))
             .collect()
+    }
+
+    #[test]
+    fn notes_are_counted() {
+        let stage = stage(&[1000, 1250, 1500], 0.0);
+        assert_eq!(stage.note_counts(0.0), (0, 0, 3));
+        assert_eq!(stage.note_counts(250.0), (1, 0, 3));
+        assert_eq!(stage.note_counts(1000.0), (2, 1, 3));
+        assert_eq!(stage.note_counts(3000.0), (0, 3, 3));
     }
 
     #[test]

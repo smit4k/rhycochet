@@ -3,7 +3,7 @@
 | Command | What it does |
 | --- | --- |
 | `rhycochet [MAP]` | Opens the launcher, with a map selected if you name one |
-| `rhycochet play [OPTIONS] <MAP>` | Plays a map in a window. Press Esc to quit |
+| `rhycochet play [OPTIONS] <MAP>` | Plays a map in a window. Press Esc to quit, F11 for fullscreen or F3 for the [debug view](README.md#debug-view) |
 | `rhycochet record [OPTIONS] <MAP>` | Saves a video of a map, which needs ffmpeg |
 | `rhycochet info <MAP>` | Prints a map's title, note count and other details |
 

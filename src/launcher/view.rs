@@ -472,7 +472,7 @@ fn with_end(mut changes: Changes, which: Handle, part: f32, length_ms: u32) -> C
 }
 
 /// What an option is called, with a capital letter.
-pub(super) fn title(option: impl ValueEnum) -> String {
+pub fn title(option: impl ValueEnum) -> String {
     let name = name(option).replace('-', " ");
     let mut letters = name.chars();
     let first = letters.next().map(|letter| letter.to_ascii_uppercase());

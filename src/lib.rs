@@ -2,6 +2,7 @@ pub mod app;
 pub mod audio;
 pub mod changes;
 pub mod dance;
+mod debug;
 mod discord;
 pub mod game;
 pub mod gpu;

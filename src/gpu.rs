@@ -15,6 +15,9 @@ pub struct Gpu {
     /// The kinds of anti-aliasing that can be used, from the least samples to
     /// the most.
     pub sample_counts: Vec<u32>,
+    pub name: String,
+    /// Which interface is used to draw, and the version of the driver.
+    pub driver: String,
 }
 
 impl Gpu {
@@ -33,11 +36,16 @@ impl Gpu {
             let features = adapter.get_texture_format_features(format);
             features.flags.supported_sample_counts()
         };
+        let info = adapter.get_info();
+        let driver = [format!("{:?}", info.backend), info.driver_info];
+        let driver = driver.into_iter().filter(|part| !part.is_empty());
         Ok(Self {
             device,
             queue,
             format,
             sample_counts,
+            name: info.name,
+            driver: driver.collect::<Vec<_>>().join(", "),
         })
     }
 

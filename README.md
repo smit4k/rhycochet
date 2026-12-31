@@ -40,6 +40,10 @@ rhycochet play map.sspm --tag 2 --mirror 4
 
 See [all command line settings](cli-settings.md) for every dance, cursor, mod and other option.
 
+## Debug view
+
+Press F3 while a map is playing to see how well it runs, along with details about your settings, GPU, the map and the cursor. The graph shows how long each frame took in the last few seconds, with those that took much longer than the rest in red. If something looks wrong, a screenshot of this helps a lot. It is never in recorded videos.
+
 ## Building rhycochet
 
 Install [Rust](https://rustup.rs) 1.90 or newer, then run:

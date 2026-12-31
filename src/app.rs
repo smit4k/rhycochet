@@ -16,6 +16,7 @@ use winit::keyboard::{Key, NamedKey};
 use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
 
 use crate::audio::{Playback, Song};
+use crate::debug::{Debug, FrameTimes};
 use crate::discord::{Discord, Status, Watching};
 use crate::game::Game;
 use crate::gpu::Gpu;
@@ -107,6 +108,8 @@ struct Running {
     launcher: Option<Launcher>,
     ui: Ui,
     playing: Option<Playing>,
+    /// Whether to show the debug view while playing.
+    debug: bool,
     /// What vertical sync has to be changed to, which can't be done while there
     /// is a frame being drawn. The launcher always has it, as there is no use
     /// in drawing more often.
@@ -156,13 +159,27 @@ impl Playing {
         }
     }
 
-    fn draw(&mut self, ui: &mut Ui, display: &Display, target: &wgpu::Texture, time_ms: f64) {
+    fn draw(
+        &mut self,
+        ui: &mut Ui,
+        display: &Display,
+        target: &wgpu::Texture,
+        time_ms: f64,
+        debug: bool,
+    ) {
         let start = Instant::now();
-        self.draw_frame(ui, display, target, time_ms);
+        self.draw_frame(ui, display, target, time_ms, debug);
         self.counter.count(start.elapsed());
     }
 
-    fn draw_frame(&mut self, ui: &mut Ui, display: &Display, target: &wgpu::Texture, time_ms: f64) {
+    fn draw_frame(
+        &mut self,
+        ui: &mut Ui,
+        display: &Display,
+        target: &wgpu::Texture,
+        time_ms: f64,
+        debug: bool,
+    ) {
         let window = [target.width(), target.height()];
         let resolution = self.graphics.resolution.filter(|&size| size != window);
         let picture = resolution.map(|[width, height]| {
@@ -177,18 +194,35 @@ impl Playing {
         let map_target = picture.unwrap_or(target);
         renderer.draw(device, queue, &mut encoder, map_target, stage, time_ms);
 
-        if picture.is_none() && !self.graphics.show_fps {
+        if picture.is_none() && !self.graphics.show_fps && !debug {
             queue.submit([encoder.finish()]);
             return;
         }
         let scale = display.window.scale_factor() as f32;
+        let window_pixels = window;
         let window = Vec2::from(window.map(|side| side as f32)) / scale;
         ui.begin(scale);
         if let Some(picture) = picture {
             let size = Vec2::new(picture.width() as f32, picture.height() as f32);
             ui.picture(fit(size, window));
         }
-        if self.graphics.show_fps {
+        if debug {
+            Debug {
+                title: &self.title,
+                stage,
+                time_ms,
+                graphics: &self.graphics,
+                gpu: &display.gpu,
+                resolution: [map_target.width(), map_target.height()],
+                window: window_pixels,
+                drawn: renderer.drawn(),
+                samples: renderer.samples(),
+                draw: &self.counter.draw,
+                work: &self.counter.work,
+                times: &self.counter.times,
+            }
+            .draw(ui);
+        } else if self.graphics.show_fps {
             const LINE_HEIGHT: f32 = 18.0;
             const VALUES_LEFT: f32 = 40.0;
             let label = Style::new(12.0, Weight::Regular, theme::MUTED);
@@ -262,6 +296,7 @@ struct Counter {
     /// How much of that was spent preparing the frame, rather than waiting for
     /// the screen or the limit.
     work: String,
+    times: FrameTimes,
 }
 
 impl Counter {
@@ -272,6 +307,7 @@ impl Counter {
             worked: Duration::ZERO,
             draw: "–".to_owned(),
             work: "–".to_owned(),
+            times: FrameTimes::new(),
         }
     }
 
@@ -279,6 +315,7 @@ impl Counter {
         /// How long to measure for, as it would be hard to read if it changed
         /// every frame.
         const PERIOD: Duration = Duration::from_millis(500);
+        self.times.count();
         self.frames += 1;
         self.worked += worked;
         let elapsed = self.since.elapsed();
@@ -345,6 +382,7 @@ impl App {
                     launcher: Some(launcher),
                     ui,
                     playing: None,
+                    debug: false,
                     changed_vsync: None,
                 }
             }
@@ -370,6 +408,7 @@ impl App {
                     launcher: None,
                     ui,
                     playing: Some(playing),
+                    debug: false,
                     changed_vsync: None,
                 }
             }
@@ -411,7 +450,7 @@ impl Running {
             if time_ms >= playing.scene.stage.length_ms() {
                 self.stop(event_loop);
             } else {
-                playing.draw(ui, &self.display, &frame.texture, time_ms);
+                playing.draw(ui, &self.display, &frame.texture, time_ms, self.debug);
             }
         } else if let Some(launcher) = &mut self.launcher {
             let scale = self.display.window.scale_factor() as f32;
@@ -515,6 +554,9 @@ impl Running {
         let key = &event.logical_key;
         match (&mut self.launcher, key) {
             (_, Key::Named(NamedKey::F11)) if !event.repeat => self.toggle_fullscreen(),
+            (_, Key::Named(NamedKey::F3)) if self.playing.is_some() => {
+                self.debug ^= !event.repeat;
+            }
             (_, Key::Named(NamedKey::Escape)) if self.playing.is_some() => self.stop(event_loop),
             (Some(launcher), _) if self.playing.is_none() => {
                 launcher.key(key, event.text.as_deref());

@@ -1,0 +1,73 @@
+# Pushing a tag such as v0.1.0 builds rhycochet and releases it with ffmpeg.
+# Running it by hand makes the same zip to test, without releasing anything.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  ZIP: rhycochet-${{ github.event_name == 'push' && github.ref_name || 'test' }}-windows.zip
+  FFMPEG_VERSION: "9.1"
+  # Of the zip. It has to be changed along with the version.
+  FFMPEG_SHA256: b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check that the tag is the version in Cargo.toml
+        if: github.event_name == 'push'
+        run: |
+          $package = (cargo metadata --format-version 1 --no-deps --locked | ConvertFrom-Json).packages[0]
+          if ($env:GITHUB_REF_NAME -ne "v$($package.version)") {
+            throw "The tag is $env:GITHUB_REF_NAME, but Cargo.toml says $($package.version)"
+          }
+
+      - name: Build
+        env:
+          # Otherwise it only opens if the Visual C++ runtime is installed.
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --release --locked
+
+      - name: Download ffmpeg
+        run: |
+          $name = "ffmpeg-$env:FFMPEG_VERSION-essentials_build"
+          Invoke-WebRequest "https://github.com/GyanD/codexffmpeg/releases/download/$env:FFMPEG_VERSION/$name.zip" -OutFile ffmpeg.zip
+          $hash = (Get-FileHash ffmpeg.zip -Algorithm SHA256).Hash
+          if ($hash -ne $env:FFMPEG_SHA256) {
+            throw "ffmpeg.zip has the wrong checksum: $hash"
+          }
+          Expand-Archive ffmpeg.zip .
+          Rename-Item $name ffmpeg
+
+      - name: Make the zip
+        run: |
+          New-Item -ItemType Directory rhycochet/licenses | Out-Null
+          Copy-Item target/release/rhycochet.exe, ffmpeg/bin/ffmpeg.exe, LICENSE rhycochet
+          Copy-Item assets/fonts/OFL.txt rhycochet/licenses/Geist.txt
+          Copy-Item ffmpeg/LICENSE rhycochet/licenses/ffmpeg.txt
+          # This says where to get its source code.
+          Copy-Item ffmpeg/README.txt rhycochet/licenses/ffmpeg-readme.txt
+          Compress-Archive rhycochet $env:ZIP
+
+      - name: Upload the zip to test
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.ZIP }}
+          # It is a zip already.
+          archive: false
+
+      - name: Release
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create $env:GITHUB_REF_NAME $env:ZIP --verify-tag --title $env:GITHUB_REF_NAME --generate-notes

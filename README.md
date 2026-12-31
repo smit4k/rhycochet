@@ -14,13 +14,14 @@ coming soon
 
 ## Running rhycochet
 
-Download the newest binary from [releases](https://github.com/smit4k/rhycochet/releases), then open it and pick a map.
+Download the newest zip from [releases](https://github.com/smit4k/rhycochet/releases) and extract it, then open `rhycochet.exe` and pick a map.
 
 You need:
 
 * Windows
 * Rhythia, installed from Steam. Its textures and fonts are read from your copy of the game.
-* [ffmpeg](https://ffmpeg.org/download.html), only if you want to record videos. Put it in your PATH or next to rhycochet.
+
+The zip comes with [ffmpeg](https://ffmpeg.org), which records videos. Keep it next to `rhycochet.exe`.
 
 Maps you have downloaded in Rhythia are listed automatically. You can also drop in `.sspm` and `.rhc` files.
 
@@ -45,7 +46,7 @@ cd rhycochet
 cargo build --release
 ```
 
-The program is saved as `target/release/rhycochet.exe`.
+The program is saved as `target/release/rhycochet.exe`. To record videos, put [ffmpeg](https://ffmpeg.org/download.html) in your PATH or next to it.
 
 ## Credits
 

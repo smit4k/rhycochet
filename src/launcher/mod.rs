@@ -3,7 +3,7 @@
 
 mod options;
 mod panel;
-mod saved;
+pub(crate) mod saved;
 mod view;
 mod widgets;
 
@@ -37,6 +37,7 @@ use crate::ui::theme::BACKGROUND;
 use crate::ui::{Rect, Ui};
 use panel::Tab;
 use saved::Saved;
+pub(crate) use view::bright_difficulty;
 pub use view::title;
 use widgets::{Grab, Handle, Scroll};
 
@@ -126,7 +127,7 @@ pub enum Look {
 }
 
 impl Look {
-    fn profile(&self) -> Result<Profile> {
+    pub fn profile(&self) -> Result<Profile> {
         match self {
             Self::Stock => Ok(Profile::default()),
             Self::Current => Profile::current(),
@@ -266,7 +267,7 @@ impl Preloaded {
     pub fn load() -> Self {
         let saved = Saved::load();
         let (files, library) = std::thread::scope(|scope| {
-            let files = scope.spawn(|| find_game(&saved));
+            let files = scope.spawn(|| find_game(saved.game.as_deref()));
             let library = library::game_maps();
             let files = files.join();
             let files = files.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
@@ -280,8 +281,9 @@ impl Preloaded {
     }
 }
 
-fn find_game(saved: &Saved) -> Result<GameFiles> {
-    match &saved.game {
+/// `executable` is where the user said it is, if they had to.
+pub(crate) fn find_game(executable: Option<&Path>) -> Result<GameFiles> {
+    match executable {
         Some(path) => GameFiles::open(path).or_else(|_| GameFiles::find()),
         None => GameFiles::find(),
     }
@@ -1010,7 +1012,7 @@ impl Launcher {
             Message::Picked(Pick::Game, path) => {
                 self.error = None;
                 let previous = self.saved.game.replace(path);
-                let files = find_game(&self.saved);
+                let files = find_game(self.saved.game.as_deref());
                 let result = files.and_then(|files| self.load_game(files, display));
                 if result.is_err() {
                     self.saved.game = previous;

@@ -29,7 +29,21 @@ To use someone's skin, drop in its `.rhs` file, or a `.json` settings file.
 
 If Discord is open then your profile shows what you are watching, which can be turned off in the settings.
 
-It works from the command line too:
+It works from a terminal too. Run `rhycochet` on its own to choose a map and how to play it, then watch it or save it as a video:
+
+```text
+  Song Title   Hard   4.52 ★   2:01
+
+  Dance       Flower
+  Cursor      Rainbow
+  Tag         2
+› Speed       ‹ 1.25× ›               How fast the map is
+  Mods        Hard rock, Ghost
+
+  Watch    Record
+```
+
+You can also do it all in one command, which the form shows for whatever you have chosen:
 
 ```sh
 rhycochet play map.sspm --dance flower --cursor rainbow

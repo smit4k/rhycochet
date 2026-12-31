@@ -13,6 +13,7 @@ use crate::changes::{Changes, Mod, Mods, SPEEDS};
 use crate::dance::{Cursor, MAX_CURSORS, Options};
 use crate::knockout::{Ranking, Rule};
 use crate::render::player_colour;
+use crate::settings::help;
 use crate::ui::theme::{BORDER, FAINT, HOVER, MUTED, PANEL, SEGMENT, TEXT};
 use crate::ui::{Align, Rect, Style, Ui, Weight};
 
@@ -522,13 +523,6 @@ fn view_replay(
     } else {
         whole.clicked.then_some(Action::Watch(row.id))
     }
-}
-
-/// What an option does.
-fn help(option: impl ValueEnum) -> String {
-    let value = option.to_possible_value();
-    let help = value.and_then(|value| value.get_help().map(ToString::to_string));
-    help.unwrap_or_default()
 }
 
 /// The name and help of each, whether it is chosen, and what choosing it does.

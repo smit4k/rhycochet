@@ -169,6 +169,39 @@ impl Changes {
     }
 }
 
+/// Reads a speed or pitch, such as 1.25 or 1.25x.
+pub fn parse_speed(text: &str) -> Result<f32, String> {
+    let speed = text.trim_end_matches('x').parse().ok();
+    let speed = speed.filter(|speed| SPEEDS.contains(speed));
+    speed.ok_or_else(|| "it has to be from 0.5 to 2".to_owned())
+}
+
+/// Reads minutes and seconds, or only seconds, as milliseconds.
+pub fn parse_time(text: &str) -> Result<u32, String> {
+    let (minutes, seconds) = text.split_once(':').unwrap_or(("0", text));
+    let time = minutes.parse::<u32>().ok().zip(seconds.parse::<f64>().ok());
+    let time = time.filter(|(_, seconds)| (0.0..1e6).contains(seconds));
+    let ms = time.map(|(minutes, seconds)| f64::from(minutes) * 6e4 + seconds * 1e3);
+    let ms = ms.filter(|&ms| ms < f64::from(u32::MAX));
+    ms.map(|ms| ms.round() as u32)
+        .ok_or_else(|| "it has to be like 1:30 or 90".to_owned())
+}
+
+/// Minutes and seconds, leaving out any less than that.
+pub fn format_length(ms: u32) -> String {
+    let seconds = ms / 1000;
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
+/// Like [`format_length`], but exact, so that [`parse_time`] reads the same.
+pub fn format_time(ms: u32) -> String {
+    let text = format_length(ms);
+    match ms % 1000 {
+        0 => text,
+        rest => format!("{text}.{rest:03}").trim_end_matches('0').to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -236,5 +269,34 @@ mod tests {
         assert_eq!(on(mods), [Mod::Ghost, Mod::Chaos]);
         mods.toggle(Mod::Ghost);
         assert_eq!(on(mods), [Mod::Chaos]);
+    }
+
+    #[test]
+    fn lengths() {
+        assert_eq!(format_length(0), "0:00");
+        assert_eq!(format_length(125_999), "2:05");
+    }
+
+    #[test]
+    fn times() {
+        assert_eq!(parse_time("90"), Ok(90_000));
+        assert_eq!(parse_time("1:30.5"), Ok(90_500));
+        for wrong in ["", "1:", "-5", "1:2:3", "nan", "99999999:0"] {
+            assert!(parse_time(wrong).is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn speeds() {
+        assert_eq!(parse_speed("1.25x"), Ok(1.25));
+        assert!(parse_speed("3").is_err() && parse_speed("nan").is_err());
+    }
+
+    #[test]
+    fn times_are_read_as_they_are_written() {
+        for (ms, text) in [(0, "0:00"), (90_500, "1:30.5"), (5_042, "0:05.042")] {
+            assert_eq!(format_time(ms), text);
+            assert_eq!(parse_time(text), Ok(ms));
+        }
     }
 }

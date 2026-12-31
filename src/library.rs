@@ -95,7 +95,7 @@ pub fn ratings_of(map: Option<&Path>) -> HashMap<OsString, f64> {
     read().unwrap_or_default()
 }
 
-fn is_in_library(path: &Path) -> bool {
+pub fn is_in_library(path: &Path) -> bool {
     data_folder().is_some_and(|folder| path.parent() == Some(&folder.join("cache/maps")))
 }
 

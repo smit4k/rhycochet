@@ -1,20 +1,20 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand};
+use ratatui::crossterm::terminal;
 use rhycochet::app;
-use rhycochet::audio::Song;
-use rhycochet::changes::{Changes, Mod, SPEEDS};
+use rhycochet::changes::{Changes, Mod, parse_speed, parse_time};
 use rhycochet::dance::{Cursor, MAX_CURSORS, Options, Style};
+use rhycochet::form;
 use rhycochet::game::{Game, Profile};
 use rhycochet::gpu::Gpu;
 use rhycochet::knockout::{MAX_PLAYERS, Ranking, Rule};
 use rhycochet::map::Map;
-use rhycochet::record::{self, Recording};
-use rhycochet::render::{Performance, Scene, Stage};
+use rhycochet::record::{self, Job, Recording};
+use rhycochet::render::Performance;
 use rhycochet::replay::{self, Replay, Score};
 use rhycochet::saved_recording;
 use rhycochet::settings::{Encoder, Quality, RESOLUTIONS, Video};
@@ -23,7 +23,8 @@ use rhycochet::settings::{Encoder, Quality, RESOLUTIONS, Video};
 #[derive(Parser)]
 #[command(name = "rhycochet", version, args_conflicts_with_subcommands = true)]
 struct Cli {
-    /// A map or replay to select in the launcher, which opens if there is no command
+    /// A map to select. Without a command there is a form to choose maps and options with, or
+    /// the launcher if this isn't in a terminal
     map: Option<PathBuf>,
     #[command(subcommand)]
     command: Option<Command>,
@@ -31,6 +32,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Open the launcher, which is a window to choose maps and options in
+    Launcher {
+        /// A map or replay to select
+        map: Option<PathBuf>,
+    },
     /// Print a map's title, note count and other details
     Info { map: PathBuf },
     /// List your scores in Rhythia, which can be watched with --replay
@@ -184,23 +190,6 @@ impl ChangeArgs {
     }
 }
 
-fn parse_speed(text: &str) -> Result<f32, String> {
-    let speed = text.trim_end_matches('x').parse().ok();
-    let speed = speed.filter(|speed| SPEEDS.contains(speed));
-    speed.ok_or_else(|| "it has to be from 0.5 to 2".to_owned())
-}
-
-/// Reads minutes and seconds, or only seconds, as milliseconds.
-fn parse_time(text: &str) -> Result<u32, String> {
-    let (minutes, seconds) = text.split_once(':').unwrap_or(("0", text));
-    let time = minutes.parse::<u32>().ok().zip(seconds.parse::<f64>().ok());
-    let time = time.filter(|(_, seconds)| (0.0..1e6).contains(seconds));
-    let ms = time.map(|(minutes, seconds)| f64::from(minutes) * 6e4 + seconds * 1e3);
-    let ms = ms.filter(|&ms| ms < f64::from(u32::MAX));
-    ms.map(|ms| ms.round() as u32)
-        .ok_or_else(|| "it has to be like 1:30 or 90".to_owned())
-}
-
 /// What a map looks like while it is played.
 #[derive(Args)]
 struct LookArgs {
@@ -276,13 +265,23 @@ fn parse_resolution(height: &str) -> Result<[u32; 2], String> {
     found.ok_or_else(|| "it has to be 720, 1080, 1440 or 2160".to_owned())
 }
 
+fn launch(map: Option<PathBuf>) -> Result<()> {
+    hide_own_console();
+    app::launch(map)
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let Some(command) = cli.command else {
-        hide_own_console();
-        return app::launch(cli.map);
+        // Replays can only be chosen in the launcher.
+        let is_replay = cli.map.as_deref().is_some_and(replay::is_replay);
+        if is_in_terminal() && !is_replay {
+            return form::run(cli.map);
+        }
+        return launch(cli.map);
     };
     match command {
+        Command::Launcher { map } => launch(map),
         Command::Info { map } => info(&map),
         Command::Replays { map } => list_replays(map.as_deref()),
         Command::Play {
@@ -304,7 +303,6 @@ fn main() -> Result<()> {
             look,
         } => {
             let (map, performance) = what.load(changes.changes(), look.options())?;
-            let changes = performance.changes;
             let saved = saved_recording();
             let video = Video {
                 resolution: resolution.unwrap_or(saved.video.resolution),
@@ -314,30 +312,15 @@ fn main() -> Result<()> {
             };
             let output = output.unwrap_or_else(|| record::output_in(&saved.folder, &map.title));
             ensure!(!output.exists(), "{} already exists", output.display());
-            let ffmpeg = saved.ffmpeg.context("ffmpeg is needed to record")?;
+            let ffmpeg = saved.ffmpeg.clone().context("ffmpeg is needed to record")?;
             let gpu = Gpu::without_window()?;
             let game = look.game()?;
-            let song = Song::decode(map.audio)?;
-            let mut stage = Stage::new(
-                &map.notes,
-                map.title,
-                map.star_rating,
-                song.duration_ms(),
-                game.profile.clone(),
-                game.note_colours()?,
-                performance,
-            );
-            changes.check(stage.song_length_ms())?;
-            if let Some(mismatch) = stage.mismatch() {
+            let title = map.title.clone();
+            let (scene, song) =
+                record::prepare(&gpu, map, performance, &game, !look.no_hud, &saved)?;
+            if let Some(mismatch) = scene.stage.mismatch() {
                 eprintln!("{mismatch}");
             }
-            stage.show_hud = !look.no_hud;
-            let song = song.changed(&changes);
-            let song = song.with_hits(stage.cues(), &game.sounds(), saved.hit_volume);
-            let scene = Scene {
-                renderer: gpu.renderer(&game, saved.samples)?,
-                stage,
-            };
             let recording = Recording {
                 scene,
                 song,
@@ -345,43 +328,65 @@ fn main() -> Result<()> {
                 ffmpeg,
                 output: output.clone(),
             };
-            record_with_progress(recording, &gpu)?;
+            record_with_progress(Job::start(recording, title, gpu))?;
             println!("Saved {}", output.display());
             Ok(())
         }
     }
 }
 
-fn record_with_progress(recording: Recording, gpu: &Gpu) -> Result<()> {
-    let progress = recording.progress();
-    let start = Instant::now();
-    std::thread::scope(|scope| {
-        let thread = scope.spawn(|| recording.run(gpu, &progress));
-        while !thread.is_finished() {
-            let done = progress.done.load(Ordering::Relaxed);
-            let fps = f64::from(done) / start.elapsed().as_secs_f64();
-            let percent = done * 100 / progress.frames.max(1);
-            eprint!("\r{percent}% ({fps:.0} FPS)  ");
-            std::thread::sleep(Duration::from_millis(100));
+fn record_with_progress(mut job: Job) -> Result<()> {
+    let result = loop {
+        if let Some(result) = job.result() {
+            break result;
         }
-        eprintln!();
-        thread.join().unwrap_or_else(|_| bail!("recording crashed"))
-    })?;
-    Ok(())
+        let width = terminal::size().map_or(80, |(width, _)| usize::from(width));
+        // Filling the last column could start another line.
+        eprint!("\r{}", job.describe(width.saturating_sub(1)));
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    eprintln!();
+    result.map(|_| ())
 }
 
-/// Windows opens a console for us when we are started from outside of one, such
-/// as by opening the program in Explorer. The launcher has no use for it.
+/// Whether we are in a terminal that was there before us. Windows opens one for
+/// us when we are started from anywhere else, such as Explorer.
+#[cfg(windows)]
+fn is_in_terminal() -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Console::{GetConsoleMode, GetConsoleProcessList};
+
+    // Some terminals only look like one to programs made for them, and wouldn't
+    // tell us about any keys.
+    let is_console = |handle| {
+        let mut mode = 0;
+        // SAFETY: this only writes to `mode`, and fails if it isn't a console.
+        unsafe { GetConsoleMode(handle, &mut mode) != 0 }
+    };
+    let mut processes = [0; 2];
+    // SAFETY: the list has room for as many as we say.
+    let count = unsafe { GetConsoleProcessList(processes.as_mut_ptr(), 2) };
+    // If nothing else uses it then it is ours.
+    count > 1
+        && is_console(std::io::stdin().as_raw_handle())
+        && is_console(std::io::stdout().as_raw_handle())
+}
+
+#[cfg(not(windows))]
+fn is_in_terminal() -> bool {
+    use std::io::IsTerminal;
+    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+}
+
+/// Closes the console that Windows opened for us, if it did. The launcher has no
+/// use for it.
 #[cfg(windows)]
 fn hide_own_console() {
-    unsafe extern "system" {
-        fn GetConsoleProcessList(processes: *mut u32, length: u32) -> u32;
-        fn FreeConsole() -> i32;
-    }
+    use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
+
     let mut processes = [0; 2];
     // SAFETY: the list has room for as many as we say.
     unsafe {
-        // If nothing else uses it then it is ours.
         if GetConsoleProcessList(processes.as_mut_ptr(), 2) == 1 {
             FreeConsole();
         }
@@ -448,25 +453,5 @@ fn audio_format(bytes: &[u8]) -> &'static str {
         [0xFF, b, ..] if b & 0xE0 == 0xE0 => "MP3",
         [b'R', b'I', b'F', b'F', ..] => "WAV",
         _ => "unknown format",
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn times() {
-        assert_eq!(parse_time("90"), Ok(90_000));
-        assert_eq!(parse_time("1:30.5"), Ok(90_500));
-        for wrong in ["", "1:", "-5", "1:2:3", "nan", "99999999:0"] {
-            assert!(parse_time(wrong).is_err(), "{wrong}");
-        }
-    }
-
-    #[test]
-    fn speeds() {
-        assert_eq!(parse_speed("1.25x"), Ok(1.25));
-        assert!(parse_speed("3").is_err() && parse_speed("nan").is_err());
     }
 }

@@ -14,8 +14,12 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 
 use crate::audio::{LEAD_IN, Song};
+use crate::changes::format_length;
+use crate::game::Game;
 use crate::gpu::Gpu;
-use crate::render::Scene;
+use crate::launcher::SavedRecording;
+use crate::map::Map;
+use crate::render::{Performance, Scene, Stage};
 use crate::settings::{Encoder, Quality, Video};
 
 /// How many frames can be on their way back from the GPU, so that it always has
@@ -37,6 +41,34 @@ pub struct Progress {
     pub done: AtomicU32,
     /// Set this to stop early, and keep nothing.
     pub cancelled: AtomicBool,
+}
+
+/// Gets a map ready to be recorded.
+pub fn prepare(
+    gpu: &Gpu,
+    map: Map,
+    performance: Performance,
+    game: &Game,
+    show_hud: bool,
+    saved: &SavedRecording,
+) -> Result<(Scene, Song)> {
+    let changes = performance.changes;
+    let song = Song::decode(map.audio)?;
+    let mut stage = Stage::new(
+        &map.notes,
+        map.title,
+        map.star_rating,
+        song.duration_ms(),
+        game.profile.clone(),
+        game.note_colours()?,
+        performance,
+    );
+    changes.check(stage.song_length_ms())?;
+    stage.show_hud = show_hud;
+    let song = song.changed(&changes);
+    let song = song.with_hits(stage.cues(), &game.sounds(), saved.hit_volume);
+    let renderer = gpu.renderer(game, saved.samples)?;
+    Ok((Scene { renderer, stage }, song))
 }
 
 impl Recording {
@@ -232,6 +264,24 @@ impl Job {
             .then(|| elapsed.mul_f32((1.0 - part) / part))
     }
 
+    /// How it is going, as a line of text that is up to `width` wide.
+    pub fn describe(&self, width: usize) -> String {
+        const MAX_BAR: usize = 40;
+        let part = self.part();
+        let done = self.progress.done.load(Ordering::Relaxed);
+        let fps = f64::from(done) / self.started.elapsed().as_secs_f64().max(0.001);
+        let left = match self.time_left() {
+            // ffmpeg still has to finish the file.
+            _ if part >= 1.0 => "finishing".to_owned(),
+            Some(left) => format!("{} left", format_length(left.as_millis() as u32)),
+            None => String::new(),
+        };
+        let percent = (part * 100.0) as u32;
+        let text = format!("{percent:>3}%  {fps:>4.0} FPS  {left:<10}");
+        let bar = bar(part, width.saturating_sub(text.len() + 2).min(MAX_BAR));
+        format!("{bar}  {text}").chars().take(width).collect()
+    }
+
     /// Once it has ended, returns whether it was finished rather than cancelled.
     pub fn result(&mut self) -> Option<Result<bool>> {
         let thread = self.thread.take_if(|thread| thread.is_finished())?;
@@ -248,6 +298,12 @@ impl Drop for Job {
             let _ = thread.join();
         }
     }
+}
+
+/// Is as full as `part`, which is from 0 to 1.
+fn bar(part: f32, width: usize) -> String {
+    let full = ((part * width as f32) as usize).min(width);
+    "█".repeat(full) + &"░".repeat(width - full)
 }
 
 /// Somewhere to copy a frame to that we can read.
@@ -469,6 +525,14 @@ pub fn output_in(folder: &Path, title: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bars_are_always_as_wide() {
+        assert_eq!(bar(0.0, 4), "░░░░");
+        assert_eq!(bar(0.55, 4), "██░░");
+        assert_eq!(bar(1.0, 4), "████");
+        assert_eq!(bar(0.5, 0), "");
+    }
 
     #[test]
     fn names_are_allowed_and_not_taken() {

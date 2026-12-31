@@ -2,14 +2,35 @@
 
 | Command | What it does |
 | --- | --- |
-| `rhycochet [MAP]` | Opens the launcher, with a map selected if you name one |
+| `rhycochet [MAP]` | Shows [a form](#the-form) in the terminal to choose a map and how to play it. If you name a map then that is already chosen |
+| `rhycochet launcher [MAP]` | Opens the launcher, with a map or replay selected if you name one |
 | `rhycochet play [OPTIONS] <MAP>` | Plays a map in a window. Press Esc to quit, F11 for fullscreen or F3 for the [debug view](README.md#debug-view) |
 | `rhycochet record [OPTIONS] <MAP>` | Saves a video of a map, which needs ffmpeg |
 | `rhycochet info <MAP>` | Prints a map's title, note count and other details |
 
+Opening `rhycochet.exe` from outside of a terminal, or dropping a file on it, opens the launcher.
+
 Maps can be `.sspm` or `.rhc` files. `--help` works after any command, and `rhycochet --version` prints the version.
 
 `play` takes its graphics and audio settings from the launcher. `record` takes the volume of hit sounds from there too.
+
+## The form
+
+Type to search for a map and press Enter to choose it. Every option is then on one page:
+
+| Key | What it does |
+| --- | --- |
+| Up and down | Go to another option, or to the buttons below them |
+| Left and right | Change the option |
+| Enter | Opens a list to choose from, or presses a button |
+| Numbers | Type an exact value, such as `1.25` or `1:30` |
+| Delete | Puts the option back to its default |
+| Esc | Goes back. While watching or recording, this stops it |
+| Ctrl+C | Quits |
+
+It starts with what you last chose, and shares that with the launcher. The command that does the same is shown at the bottom, and the last one you used is printed when you quit.
+
+Replays and knockouts are only in the launcher and `play --replay` for now.
 
 ## Dance and cursor
 

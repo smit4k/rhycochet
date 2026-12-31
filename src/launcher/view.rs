@@ -7,7 +7,7 @@ use glam::{Vec2, Vec4};
 use super::panel::Tab;
 use super::widgets::{Handle, LABEL, SMALL, VALUE, big_button, text_button, timeline};
 use super::{Action, Launcher, Look, Mode, Pick};
-use crate::changes::Changes;
+use crate::changes::{Changes, format_length};
 use crate::library::Entry;
 use crate::settings::name;
 use crate::ui::theme::{
@@ -481,7 +481,7 @@ pub fn title(option: impl ValueEnum) -> String {
 
 /// The colour of a difficulty, except that the hardest is lighter as it would
 /// be too dark to stand out.
-fn bright_difficulty(level: u8) -> Vec4 {
+pub(crate) fn bright_difficulty(level: u8) -> Vec4 {
     let colour = theme::difficulty(level);
     colour.lerp(TEXT, if level == 5 { 0.5 } else { 0.0 })
 }
@@ -520,20 +520,9 @@ fn view_row(ui: &mut Ui, entry: &Entry, id: usize, row: Rect, selected: bool, re
     ui.text(&names, left, lower, Align::Left, right - left, SMALL);
 }
 
-pub(super) fn format_length(ms: u32) -> String {
-    let seconds = ms / 1000;
-    format!("{}:{:02}", seconds / 60, seconds % 60)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn lengths() {
-        assert_eq!(format_length(0), "0:00");
-        assert_eq!(format_length(125_999), "2:05");
-    }
 
     #[test]
     fn choosing_part_of_a_map() {

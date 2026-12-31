@@ -4,6 +4,7 @@ pub mod changes;
 pub mod dance;
 mod debug;
 mod discord;
+pub mod form;
 pub mod game;
 pub mod gpu;
 pub mod judge;
@@ -20,4 +21,4 @@ mod splash;
 mod stars;
 mod ui;
 
-pub use launcher::saved_recording;
+pub use launcher::{SavedRecording, saved_recording};

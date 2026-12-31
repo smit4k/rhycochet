@@ -83,7 +83,7 @@ impl Saved {
         self.opened.truncate(MAX_OPENED);
     }
 
-    fn from_json(json: &Value) -> Self {
+    pub fn from_json(json: &Value) -> Self {
         let path = |value: &Value| value.as_str().map(PathBuf::from);
         let opened = json["opened"].as_array().into_iter().flatten();
         Self {

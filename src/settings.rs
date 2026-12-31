@@ -81,6 +81,13 @@ pub fn name(option: impl ValueEnum) -> String {
     value.map_or(String::new(), |value| value.get_name().to_owned())
 }
 
+/// What an option does.
+pub fn help(option: impl ValueEnum) -> String {
+    let value = option.to_possible_value();
+    let help = value.and_then(|value| value.get_help().map(ToString::to_string));
+    help.unwrap_or_default()
+}
+
 pub fn named<T: ValueEnum + Default>(json: &Value) -> T {
     let name = json.as_str().unwrap_or_default();
     T::from_str(name, true).unwrap_or_default()

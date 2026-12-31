@@ -76,6 +76,6 @@ The program is saved as `target/release/rhycochet.exe`. To record videos, put [f
 * [TechnoJo4](https://github.com/TechnoJo4), whose osu! fork the momentum dance comes from
 * [Rhythia](https://www.rhythia.com), the game itself, and [its old version](https://github.com/Rhythia/sound-space-plus), which the mods are based on
 * [Signalsmith Stretch](https://github.com/Signalsmith-Audio/signalsmith-stretch), which changes the speed of songs without changing their pitch, and its [Rust port](https://github.com/SludgePhD/signalsmith-stretch-rust)
-* [Geist](https://github.com/vercel/geist-font), the launcher's font, under the [SIL Open Font License](assets/fonts/OFL.txt)
+* [Quicksand](https://github.com/andrew-paglinawan/QuicksandFamily), the launcher's font, under the [SIL Open Font License](assets/fonts/OFL.txt)
 
 rhycochet is licensed under the [GPL-3.0](LICENSE). It isn't affiliated with Rhythia.

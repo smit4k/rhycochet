@@ -24,11 +24,12 @@ use crate::discord::{Discord, Status};
 use crate::game::Game;
 use crate::gpu::Gpu;
 use crate::launcher::saved::Saved;
-use crate::launcher::{bright_difficulty, find_game, saved_recording};
+use crate::launcher::{find_game, saved_recording};
 use crate::library::{self, Entry};
 use crate::map::Map;
 use crate::record::{self, Job, Recording};
 use crate::render::Performance;
+use crate::ui::theme;
 use maps::Maps;
 use options::Page;
 use values::{Values, describe_length};
@@ -593,7 +594,7 @@ fn height_of(text: &Paragraph, width: u16) -> u16 {
 }
 
 fn difficulty_colour(level: u8) -> Color {
-    let [r, g, b, _] = bright_difficulty(level)
+    let [r, g, b, _] = theme::difficulty(level)
         .to_array()
         .map(|part| (part * 255.0).round() as u8);
     Color::Rgb(r, g, b)

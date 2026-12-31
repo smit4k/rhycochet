@@ -7,14 +7,14 @@ use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::{
     ANTIALIASED_QUALITY, AddFontMemResourceEx, CLIP_DEFAULT_PRECIS, CreateFontW, CreateSolidBrush,
     DEFAULT_CHARSET, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW,
-    FW_NORMAL, FillRect, GdiFlush, GetDC, OUT_DEFAULT_PRECIS, ReleaseDC, SelectObject, SetBkMode,
+    FW_BOLD, FillRect, GdiFlush, GetDC, OUT_DEFAULT_PRECIS, ReleaseDC, SelectObject, SetBkMode,
     SetTextColor, TRANSPARENT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
-use crate::ui::{REGULAR_FONT, theme};
+use crate::ui::{FONT, FONT_NAME, theme};
 
 const TEXT: &str = "Initializing…";
 const TEXT_SIZE: f64 = 15.0;
@@ -52,7 +52,7 @@ fn set_cloaked(window: HWND, cloaked: bool) {
 
 fn paint(window: HWND, scale: f64) {
     let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<_>>();
-    let (text, font_name) = (wide(TEXT), wide("Geist"));
+    let (text, font_name) = (wide(TEXT), wide(FONT_NAME));
     let height = -(TEXT_SIZE * scale).round() as i32;
     // SAFETY: the strings end with a zero and live for long enough, and
     // everything made here is only deleted once nothing uses it.
@@ -60,8 +60,8 @@ fn paint(window: HWND, scale: f64) {
         let mut fonts = 0;
         // Only we can use it, and it goes away by itself when we close.
         AddFontMemResourceEx(
-            REGULAR_FONT.as_ptr().cast(),
-            REGULAR_FONT.len() as u32,
+            FONT.as_ptr().cast(),
+            FONT.len() as u32,
             std::ptr::null(),
             &raw mut fonts,
         );
@@ -77,7 +77,7 @@ fn paint(window: HWND, scale: f64) {
             0,
             0,
             0,
-            FW_NORMAL as i32,
+            FW_BOLD as i32,
             0,
             0,
             0,

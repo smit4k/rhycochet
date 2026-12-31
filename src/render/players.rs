@@ -237,7 +237,7 @@ fn counting(player: &Player, time_ms: f64, number: impl Fn(&Tally) -> u64) -> u6
     (0..SAMPLES).map(number).sum::<u64>() / u64::from(SAMPLES)
 }
 
-pub(super) fn with_commas(number: u64) -> String {
+pub(crate) fn with_commas(number: u64) -> String {
     let digits = number.to_string();
     let mut text = String::new();
     for (i, digit) in digits.chars().enumerate() {

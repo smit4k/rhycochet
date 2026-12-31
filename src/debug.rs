@@ -10,7 +10,7 @@ use crate::gpu::Gpu;
 use crate::launcher::title;
 use crate::render::{Drawn, Stage};
 use crate::settings::Graphics;
-use crate::ui::{Align, Rect, Style, Ui, Weight, theme};
+use crate::ui::{Align, Rect, Style, Ui, theme};
 
 /// How many bars the graph has, which are a logical pixel wide. With any more,
 /// this would cover what is left of the playfield in a window of normal size.
@@ -74,7 +74,7 @@ impl FrameTimes {
     }
 
     fn draw(&self, ui: &mut Ui, area: Rect) {
-        ui.fill(area, 0.0, theme::TRACK);
+        ui.fill(area, 0.0, theme::BACKGROUND);
         let worst = self.worst_ms();
         let average = self.bars.iter().sum::<f32>() / self.bars.len().max(1) as f32;
         // If they are all alike then they fill half of it.
@@ -119,9 +119,9 @@ impl Debug<'_> {
         let back = Rect::new(corner.x, corner.y, size.x, size.y);
         ui.fill(back, 6.0, theme::PANEL.with_w(0.92));
 
-        let heading = Style::new(12.0, Weight::SemiBold, theme::TEXT);
-        let label = Style::new(12.0, Weight::Regular, theme::MUTED);
-        let value = Style::new(12.0, Weight::Medium, theme::TEXT);
+        let heading = Style::new(12.0, theme::TEXT);
+        let label = Style::new(12.0, theme::MUTED);
+        let value = Style::new(12.0, theme::TEXT);
         let Vec2 { x, mut y } = corner + PADDING;
         let middle = LINE_HEIGHT / 2.0;
         let version = concat!("rhycochet ", env!("CARGO_PKG_VERSION"));

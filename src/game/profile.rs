@@ -11,6 +11,8 @@ use super::GameFiles;
 /// The name of the game's folder in the user's application data.
 const DATA_FOLDER: &str = "CapoRhythia";
 
+pub const DEFAULT_HIT_SOUND: &str = "Sounds/default_hits/creamy.mp3";
+
 /// The settings that affect drawing. Colours are sRGB, and a few settings have
 /// been converted to more convenient units.
 #[derive(Debug, Clone)]
@@ -68,6 +70,14 @@ pub struct Profile {
     pub points: bool,
     pub misses: bool,
     pub notes: bool,
+
+    /// What hits and misses sound like, or `None` if they are silent.
+    pub hit_sound: Option<String>,
+    pub miss_sound: Option<String>,
+    /// How much of a combo has to be lost for a miss to make a sound.
+    pub miss_sound_combo: usize,
+    /// How loud these are compared to the song.
+    pub hit_volume: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -278,6 +288,10 @@ impl Profile {
             points: s.flag("RightPanelPointsEnabled", true),
             misses: s.flag("RightPanelMissesEnabled", true),
             notes: s.flag("RightPanelNotesEnabled", true),
+            hit_sound: s.sound("HitSound", DEFAULT_HIT_SOUND),
+            miss_sound: s.sound("MissSound", ""),
+            miss_sound_combo: s.number("MissSoundComboThreshold", 5.0).max(0.0) as usize,
+            hit_volume: s.hit_volume(),
         }
     }
 }
@@ -327,6 +341,21 @@ impl Settings {
     fn text(&self, name: &str, default: &str) -> String {
         let value = self.value(name).and_then(Value::as_str);
         value.unwrap_or(default).to_owned()
+    }
+
+    fn sound(&self, name: &str, default: &str) -> Option<String> {
+        let sound = self.text(name, default);
+        (!["", "none"].contains(&sound.trim())).then_some(sound)
+    }
+
+    /// Everything has a volume of its own in the game, up to 100. What matters
+    /// here is how loud hits are next to the song.
+    fn hit_volume(&self) -> f32 {
+        /// With the song turned down a lot there would be nothing but hits.
+        const LOUDEST: f32 = 4.0;
+        let part = |name, default| (self.number(name, default) / 100.0).max(0.0);
+        let hits = part("EffectsVolume", 50.0) * part("HitSoundVolume", 100.0);
+        (hits / part("MusicVolume", 30.0).max(0.01)).min(LOUDEST)
     }
 
     /// Colours are three settings, with values up to 255.
@@ -384,6 +413,7 @@ impl Settings {
             (image_placement, "background image placement"),
             (on("BloomShaderEnabled"), "bloom"),
             (!["none", ""].contains(&&*text("HitEffect")), "hit effect"),
+            (self.sound("FailSound", "").is_some(), "fail sound"),
             (on("PlayfieldGridEnabled"), "playfield grid"),
             (on("SpinCamera") || on("SpinBoundedCamera"), "spin camera"),
             (differs("GridParallax", 0.0, 0.0), "grid parallax"),
@@ -460,6 +490,23 @@ mod tests {
         let p = profile(json!({"LeftPanelComboRingEnabled": false, "PanelColorRed": 51}));
         assert!(p.combo_ring.is_none());
         assert_eq!(p.panel_background.colour, Vec3::new(0.2, 0.0, 0.0));
+    }
+
+    #[test]
+    fn hits_are_as_loud_as_in_the_game() {
+        let p = Profile::default();
+        assert_eq!(p.hit_sound.as_deref(), Some(DEFAULT_HIT_SOUND));
+        assert_eq!((p.miss_sound, p.miss_sound_combo), (None, 5));
+        assert!((p.hit_volume - 0.5 / 0.3).abs() < 1e-3);
+        let p = profile(json!({
+            "HitSound": {"Value": ""},
+            "MissSound": {"Value": "miss.wav"},
+            "MusicVolume": {"Value": 80},
+            "HitSoundVolume": {"Value": 40},
+        }));
+        assert_eq!((p.hit_sound, p.miss_sound), (None, Some("miss.wav".into())));
+        assert!((p.hit_volume - 0.25).abs() < 1e-3);
+        assert_eq!(profile(json!({"MusicVolume": 0})).hit_volume, 4.0);
     }
 
     #[test]

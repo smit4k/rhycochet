@@ -339,8 +339,15 @@ fn view_audio(ui: &mut Ui, area: Rect, audio: &mut Audio) {
         audio.volume = (part * 100.0).round() / 100.0;
     }
 
+    let y = label(ui, area, 1, "Hit sounds", "Which one depends on the look");
+    let value = format!("{:.0}%", audio.hit_volume * 100.0);
+    ui.text(&value, x - 18.0, y, Align::Right, 60.0, SMALL);
+    if let Some(part) = slider(ui, x, y, SLIDER_WIDTH, Some(audio.hit_volume)) {
+        audio.hit_volume = (part * 100.0).round() / 100.0;
+    }
+
     let help = "Raise it if notes come too early";
-    let y = label(ui, area, 1, "Offset", help);
+    let y = label(ui, area, 2, "Offset", help);
     let value = match audio.offset_ms {
         0.0 => "0 ms".to_owned(),
         offset => format!("{offset:+.0} ms"),

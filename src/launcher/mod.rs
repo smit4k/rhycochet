@@ -19,11 +19,12 @@ use winit::keyboard::{Key, NamedKey};
 use winit::window::Window;
 
 use crate::app::Display;
-use crate::audio::{Preview, Song};
+use crate::audio::{Preview, Song, Sounds};
 use crate::changes::Changes;
 use crate::dance::{Options, Style};
 use crate::discord::Status;
 use crate::game::{Game, GameFiles, Profile};
+use crate::judge::Cue;
 use crate::knockout::{MAX_PLAYERS, Rule};
 use crate::library::{self, Entry};
 use crate::map::Map;
@@ -46,6 +47,7 @@ pub fn saved_settings() -> Settings {
 pub struct SavedRecording {
     pub video: Video,
     pub samples: u32,
+    pub hit_volume: f32,
     pub folder: PathBuf,
     /// `None` if it couldn't be found.
     pub ffmpeg: Option<PathBuf>,
@@ -56,6 +58,7 @@ pub fn saved_recording() -> SavedRecording {
     SavedRecording {
         video: saved.settings.video,
         samples: saved.settings.graphics.samples,
+        hit_volume: saved.settings.audio.hit_volume,
         folder: saved.videos_folder(),
         ffmpeg: saved.ffmpeg(),
     }
@@ -64,13 +67,38 @@ pub fn saved_recording() -> SavedRecording {
 /// Something that was being done in the background is finished.
 pub enum Message {
     Decoded(PathBuf, Box<Result<Song>>),
-    /// A map's song has been changed to how it will be played.
-    Changed(PathBuf, Changes, Box<Song>),
+    /// What will be heard of a map has been made.
+    Mixed(PathBuf, Box<Mixed>),
     Picked(Pick, PathBuf),
     /// Maps or replays to open.
     Opened(Vec<PathBuf>),
     /// The maps in a folder.
     Listed(PathBuf, Vec<Entry>),
+}
+
+/// Everything that decides what is heard of a map's song.
+#[derive(Clone)]
+struct Mix {
+    changes: Changes,
+    cues: Arc<[Cue]>,
+    sounds: Arc<Sounds>,
+    hit_volume: f32,
+}
+
+impl PartialEq for Mix {
+    fn eq(&self, other: &Self) -> bool {
+        self.changes == other.changes
+            && self.hit_volume == other.hit_volume
+            && Arc::ptr_eq(&self.sounds, &other.sounds)
+            && self.cues == other.cues
+    }
+}
+
+pub struct Mixed {
+    mix: Mix,
+    /// Without any hits, as they change more often and are quicker to add.
+    changed: Song,
+    song: Song,
 }
 
 /// What a file is being picked for.
@@ -165,10 +193,10 @@ struct Selected {
     map: Map,
     /// `None` until it has been decoded.
     song: Option<Song>,
-    /// How the song will be played, and what changes that is for.
-    changed_song: Option<(Changes, Song)>,
+    /// How the song will be played.
+    mixed: Option<Mixed>,
     /// What is being made at the moment, which stops if this is dropped.
-    changing: Option<(Changes, Arc<()>)>,
+    mixing: Option<(Mix, Arc<()>)>,
     /// The player's own, newest first.
     scores: Vec<Score>,
     /// From files.
@@ -187,30 +215,39 @@ impl Selected {
 
     /// Returns the song as it will be played, or starts making it if it isn't
     /// ready yet.
-    fn changed_song(&mut self, changes: Changes, proxy: &EventLoopProxy<Message>) -> Option<&Song> {
-        let changes = changes.of_song();
+    fn mix_song(&mut self, mix: &Mix, proxy: &EventLoopProxy<Message>) -> Option<&Song> {
         let song = self.song.as_ref()?;
-        let is_changing = self.changing.as_ref().is_some_and(|(to, _)| *to == changes);
-        if self.ready_song(changes).is_none() && !is_changing {
+        let is_ready = self.mixed.as_ref().is_some_and(|mixed| mixed.mix == *mix);
+        let is_mixing = self.mixing.as_ref().is_some_and(|(other, _)| other == mix);
+        if !is_ready && !is_mixing {
             let handle = Arc::new(());
             let wanted = Arc::downgrade(&handle);
-            self.changing = Some((changes, handle));
+            self.mixing = Some((mix.clone(), handle));
+            let changed = self.mixed.as_ref();
+            let changed = changed.filter(|mixed| mixed.mix.changes == mix.changes);
+            let changed = changed.map(|mixed| mixed.changed.clone());
             let (song, path, proxy) = (song.clone(), self.entry.path.clone(), proxy.clone());
+            let mix = mix.clone();
             std::thread::spawn(move || {
                 let wanted = || wanted.strong_count() > 0;
-                if let Some(song) = song.changed_while(&changes, wanted) {
+                let changed = changed.or_else(|| song.changed_while(&mix.changes, wanted));
+                if let Some(changed) = changed {
+                    let song = changed.with_hits(&mix.cues, &mix.sounds, mix.hit_volume);
+                    let mixed = Box::new(Mixed { mix, changed, song });
                     // If this fails then the window is closed.
-                    let _ = proxy.send_event(Message::Changed(path, changes, Box::new(song)));
+                    let _ = proxy.send_event(Message::Mixed(path, mixed));
                 }
             });
         }
-        self.ready_song(changes)
+        let mixed = self.mixed.as_ref().filter(|_| is_ready);
+        mixed.map(|mixed| &mixed.song)
     }
 
-    /// Returns the song as it will be played, if it has been made.
-    fn ready_song(&self, changes: Changes) -> Option<&Song> {
-        let (made_for, song) = self.changed_song.as_ref()?;
-        (*made_for == changes.of_song()).then_some(song)
+    /// Returns the song at the right speed and so on, if it has been made. The
+    /// hits could still be from before something else changed.
+    fn preview_song(&self, changes: Changes) -> Option<&Song> {
+        let mixed = self.mixed.as_ref()?;
+        (mixed.mix.changes == changes.of_song()).then_some(&mixed.song)
     }
 }
 
@@ -226,6 +263,8 @@ pub struct Launcher {
     selected: Option<Selected>,
     /// `None` if the game couldn't be found.
     game: Option<Game>,
+    /// What the chosen look has for hits and misses.
+    sounds: Arc<Sounds>,
     renderer: Option<Renderer>,
     stage: Option<Stage>,
     preview: Option<wgpu::Texture>,
@@ -276,6 +315,7 @@ impl Launcher {
             found: Vec::new(),
             selected: None,
             game: None,
+            sounds: Arc::default(),
             renderer: None,
             stage: None,
             preview: None,
@@ -384,6 +424,7 @@ impl Launcher {
                 .gpu
                 .renderer(&game, self.saved.settings.graphics.samples)?,
         );
+        self.sounds = Arc::new(game.sounds());
         self.game = Some(game);
         self.update_stage()
     }
@@ -398,7 +439,10 @@ impl Launcher {
                 .note_colours()
                 .and_then(|_| display.gpu.renderer(game, samples));
             match renderer {
-                Ok(renderer) => self.renderer = Some(renderer),
+                Ok(renderer) => {
+                    self.renderer = Some(renderer);
+                    self.sounds = Arc::new(game.sounds());
+                }
                 Err(error) => {
                     game.profile = previous;
                     return Err(error);
@@ -579,7 +623,7 @@ impl Launcher {
         let (Some(stage), Some(selected)) = (&self.stage, &mut self.selected) else {
             return self.sound.stop();
         };
-        match selected.ready_song(changes) {
+        match selected.preview_song(changes) {
             Some(song) if has_focus && self.has_chosen => {
                 let audio = self.saved.settings.audio;
                 let time_ms = self.sound.follow(song, picture_ms, audio);
@@ -597,9 +641,15 @@ impl Launcher {
 
     /// The selected map's song, as it will be played.
     fn song(&mut self) -> Result<Song> {
-        let changes = self.changes();
+        let stage = self.stage.as_ref().context("there is nothing to show")?;
+        let mix = Mix {
+            changes: self.changes().of_song(),
+            cues: stage.cues().clone(),
+            sounds: self.sounds.clone(),
+            hit_volume: self.saved.settings.audio.hit_volume,
+        };
         let selected = self.selected.as_mut().context("no map is selected")?;
-        let song = selected.changed_song(changes, &self.proxy);
+        let song = selected.mix_song(&mix, &self.proxy);
         song.cloned().context("the song isn't ready")
     }
 
@@ -668,8 +718,8 @@ impl Launcher {
             entry,
             map,
             song: None,
-            changed_song: None,
-            changing: None,
+            mixed: None,
+            mixing: None,
             scores,
             opened: Vec::new(),
             watched: Vec::new(),
@@ -802,16 +852,16 @@ impl Launcher {
                 // Another map has been selected since.
                 _ => Ok(()),
             },
-            Message::Changed(path, changes, song) => {
+            Message::Mixed(path, mixed) => {
                 if let Some(selected) = &mut self.selected
                     && selected.entry.path == path
                     && selected
-                        .changing
+                        .mixing
                         .as_ref()
-                        .is_some_and(|(to, _)| *to == changes)
+                        .is_some_and(|(mix, _)| *mix == mixed.mix)
                 {
-                    selected.changing = None;
-                    selected.changed_song = Some((changes, *song));
+                    selected.mixing = None;
+                    selected.mixed = Some(*mixed);
                 }
                 Ok(())
             }

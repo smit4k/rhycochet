@@ -40,6 +40,8 @@ pub struct Graphics {
 pub struct Audio {
     /// From 0 to 1.
     pub volume: f32,
+    /// How loud hits are, where 1 is the same as in the game.
+    pub hit_volume: f32,
     /// How much later to show everything, for when the sound is late.
     pub offset_ms: f32,
 }
@@ -116,6 +118,7 @@ impl Settings {
             },
             audio: Audio {
                 volume: number("volume", 0.0..=1.0, 1.0),
+                hit_volume: number("hit_volume", 0.0..=1.0, 1.0),
                 offset_ms: number("offset_ms", OFFSETS_MS, 0.0),
             },
             video: Video {
@@ -145,6 +148,7 @@ impl Settings {
             "samples": graphics.samples,
             "show_fps": graphics.show_fps,
             "volume": audio.volume,
+            "hit_volume": audio.hit_volume,
             "offset_ms": audio.offset_ms,
             "video_resolution": video.resolution[1],
             "video_fps": video.fps,
@@ -172,6 +176,7 @@ mod tests {
             },
             audio: Audio {
                 volume: 0.5,
+                hit_volume: 0.25,
                 offset_ms: -35.0,
             },
             video: Video {

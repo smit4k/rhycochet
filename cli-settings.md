@@ -9,7 +9,7 @@
 
 Maps can be `.sspm` or `.rhc` files. `--help` works after any command, and `rhycochet --version` prints the version.
 
-`play` takes its graphics and audio settings from the launcher.
+`play` takes its graphics and audio settings from the launcher. `record` takes the volume of hit sounds from there too.
 
 ## Dance and cursor
 

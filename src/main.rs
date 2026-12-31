@@ -328,13 +328,15 @@ fn main() -> Result<()> {
                 eprintln!("{mismatch}");
             }
             stage.show_hud = !look.no_hud;
+            let song = song.changed(&changes);
+            let song = song.with_hits(stage.cues(), &game.sounds(), saved.hit_volume);
             let scene = Scene {
                 renderer: gpu.renderer(&game, saved.samples)?,
                 stage,
             };
             let recording = Recording {
                 scene,
-                song: song.changed(&changes),
+                song,
                 video,
                 ffmpeg,
                 output: output.clone(),

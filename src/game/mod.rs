@@ -9,6 +9,8 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use glam::Vec3;
 
+use crate::audio::{Sound, Sounds};
+
 pub use files::GameFiles;
 pub use profile::data_folder;
 pub use profile::{BackgroundImage, Cursor, Profile, Rays, Trail};
@@ -29,6 +31,26 @@ impl Game {
             },
             profile,
         })
+    }
+
+    /// What hits and misses sound like. A sound that can't be used, such as one
+    /// that is on someone else's computer, isn't worth stopping for.
+    pub fn sounds(&self) -> Sounds {
+        let profile = &self.profile;
+        let sound = |name: &str| {
+            let bytes = profile.read(&self.files, name)?;
+            Sound::decode(bytes)
+        };
+        let hit = profile.hit_sound.as_deref();
+        let miss = profile.miss_sound.as_deref();
+        Sounds {
+            hit: hit.and_then(|name| {
+                let default = || sound(profile::DEFAULT_HIT_SOUND);
+                sound(name).or_else(|_| default()).ok()
+            }),
+            miss: miss.and_then(|name| sound(name).ok()),
+            volume: profile.hit_volume,
+        }
     }
 
     /// The colours that notes cycle through, in sRGB.

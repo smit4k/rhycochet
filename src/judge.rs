@@ -30,6 +30,13 @@ pub enum Outcome {
     NotPlayed,
 }
 
+/// Something that makes a sound.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Cue {
+    pub time_ms: f64,
+    pub is_hit: bool,
+}
+
 /// Everything that has happened up to some moment.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Tally {
@@ -255,6 +262,23 @@ impl Results {
         self.tallies.last().map(|(time_ms, _)| *time_ms)
     }
 
+    /// What there is to hear. Misses only make a sound if there was at least
+    /// this much of a combo to lose. Several at the same moment sound like one.
+    pub fn cues(&self, miss_combo: usize) -> Vec<Cue> {
+        let mut previous = Tally::START;
+        let mut cues: Vec<Cue> = Vec::new();
+        for &(time_ms, tally) in &self.tallies {
+            let is_hit = tally.hits > previous.hits;
+            let is_heard = is_hit || previous.combo >= miss_combo;
+            let cue = Cue { time_ms, is_hit };
+            if is_heard && cues.last() != Some(&cue) {
+                cues.push(cue);
+            }
+            previous = tally;
+        }
+        cues
+    }
+
     pub fn outcomes(&self) -> &[Outcome] {
         &self.outcomes
     }
@@ -371,6 +395,23 @@ mod tests {
             time_ms,
             position: Vec2::new(x, 0.0),
         }
+    }
+
+    #[test]
+    fn hits_are_heard_and_misses_that_end_a_combo() {
+        use Outcome::{Hit, Missed, NotPlayed};
+        let results = Results::new(vec![
+            Missed(10.0),
+            Hit(20.0),
+            Hit(20.0),
+            NotPlayed,
+            Missed(30.0),
+            Hit(40.0),
+            Missed(50.0),
+        ]);
+        let cues = results.cues(2);
+        let cues: Vec<_> = cues.iter().map(|cue| (cue.time_ms, cue.is_hit)).collect();
+        assert_eq!(cues, [(20.0, true), (30.0, false), (40.0, true)]);
     }
 
     #[test]

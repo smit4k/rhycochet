@@ -1,5 +1,7 @@
 //! Audio playback, and the clock that keeps the picture in time with it.
 
+mod hits;
+
 use std::fs::File;
 use std::io::{BufWriter, Cursor, Write};
 use std::path::Path;
@@ -14,6 +16,8 @@ use signalsmith_stretch_rust::Stretcher;
 
 use crate::changes::Changes;
 use crate::settings::Audio;
+
+pub use hits::{Sound, Sounds};
 
 /// Time between playback starting and the song starting, the same as in
 /// the open-source client by default.

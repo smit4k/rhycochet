@@ -50,12 +50,15 @@ pub fn play(map: Map, performance: Performance, game: Game, show_hud: bool) -> R
         eprintln!("{mismatch}");
     }
     stage.show_hud = show_hud;
+    let settings = saved_settings();
+    let song = song.changed(&changes);
+    let song = song.with_hits(stage.cues(), &game.sounds(), settings.audio.hit_volume);
     run(Start::Play(Box::new(PlayOnly {
         title: map.title,
-        song: song.changed(&changes),
+        song,
         stage,
         game,
-        settings: saved_settings(),
+        settings,
     })))
 }
 

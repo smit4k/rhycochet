@@ -14,7 +14,7 @@ use super::text::{Alignment, Typesetter};
 use crate::changes::{Changes, Mod};
 use crate::dance::{self, Mover, START_MS};
 use crate::game::{Profile, Rays, Trail};
-use crate::judge::{Grade, Results, Ring, Tally, points};
+use crate::judge::{Cue, Grade, Results, Ring, Tally, points};
 use crate::knockout::{Player, Rule, knock_out};
 use crate::map::Note;
 use crate::replay::Replay;
@@ -111,6 +111,8 @@ pub struct Stage {
     performance: Performance,
     /// In a knockout this is for any of the players.
     results: Results,
+    /// The hits and misses that can be heard.
+    cues: Arc<[Cue]>,
     /// Each has a cursor. There are none unless it is a knockout.
     players: Vec<Player>,
     mismatch: Option<String>,
@@ -502,6 +504,7 @@ impl Stage {
             cursors: Vec::new(),
             performance,
             results: Results::new(Vec::new()),
+            cues: Arc::default(),
             players,
             mismatch,
             show_hud: true,
@@ -555,6 +558,9 @@ impl Stage {
         };
         let cursors = paths.into_iter().map(|path| Dancer { path, glow: None });
         self.cursors = cursors.collect();
+        let mut cues = self.results.cues(self.profile.miss_sound_combo);
+        cues.retain(|cue| cue.time_ms <= self.length_ms);
+        self.cues = cues.into();
         self.set_glow();
     }
 
@@ -592,6 +598,11 @@ impl Stage {
     /// Says if any replay doesn't seem to be for this version of the map.
     pub fn mismatch(&self) -> Option<&str> {
         self.mismatch.as_deref()
+    }
+
+    /// The hits and misses that can be heard, in order.
+    pub fn cues(&self) -> &Arc<[Cue]> {
+        &self.cues
     }
 
     pub fn players(&self) -> &[Player] {

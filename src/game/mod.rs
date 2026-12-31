@@ -11,7 +11,7 @@ use glam::Vec3;
 
 pub use files::GameFiles;
 pub use profile::data_folder;
-pub use profile::{BackgroundImage, Bar, Cursor, Profile, Rays, Trail};
+pub use profile::{BackgroundImage, Cursor, Profile, Rays, Trail};
 
 /// Everything that decides how the game looks for a particular player.
 pub struct Game {

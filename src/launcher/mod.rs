@@ -422,6 +422,7 @@ impl Launcher {
                 let mut stage = Stage::new(
                     &map.notes,
                     map.title.clone(),
+                    map.star_rating,
                     song_ms,
                     game.profile.clone(),
                     game.note_colours()?,

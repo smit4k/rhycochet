@@ -50,14 +50,22 @@ pub struct Profile {
     /// How far the panels tilt towards the camera, in radians.
     pub panel_angle: f32,
     pub panel_opacity: f32,
+    /// How far the side panels are from the border, in the game's own units.
+    pub panel_gap: f32,
+    pub panel_background: Fill,
     pub font: String,
     pub text_colour: Vec3,
     pub value_size: f32,
     pub song_info: bool,
-    pub progress_bar: Option<Bar>,
-    pub health_bar: Option<Bar>,
+    pub progress_bar: Option<Fill>,
+    pub health_bar: Option<Fill>,
+    pub combo_text: ComboText,
+    pub combo_ring: Option<Fill>,
+    pub pauses: bool,
     pub grade: bool,
     pub accuracy: bool,
+    pub score: bool,
+    pub points: bool,
     pub misses: bool,
     pub notes: bool,
 }
@@ -98,9 +106,18 @@ pub struct Rays {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct Bar {
+pub struct Fill {
     pub colour: Vec3,
     pub opacity: f32,
+}
+
+/// The large combo in the playfield.
+#[derive(Debug, Clone, Copy)]
+pub struct ComboText {
+    pub fill: Fill,
+    pub size: f32,
+    /// How far down the playfield it is, from 0 to 1.
+    pub down: f32,
 }
 
 impl Profile {
@@ -176,8 +193,12 @@ impl Profile {
                 shrinks: s.flag("CursorTrailShrinkOverTime", true),
             }
         });
+        let fill = |colour: &str, default, opacity: &str, default_opacity| Fill {
+            colour: s.colour(colour, default),
+            opacity: s.number(opacity, default_opacity),
+        };
         let bar = |name: &str, colour| {
-            s.flag(&format!("{name}Enabled"), true).then(|| Bar {
+            s.flag(&format!("{name}Enabled"), true).then(|| Fill {
                 colour: s.colour(&format!("{name}Color"), colour),
                 opacity: s.number(&format!("{name}Alpha"), 0.862_745_1),
             })
@@ -224,14 +245,37 @@ impl Profile {
             }),
             panel_angle: s.number("PanelAngle", 0.03) * std::f32::consts::TAU,
             panel_opacity: s.number("PanelOpacity", 1.0),
+            panel_gap: s.number("PanelGap", 30.0),
+            panel_background: fill("PanelColor", [0.0; 3], "PanelBackgroundOpacity", 0.5),
             font: s.text("InterfaceFont", "Fonts/default2.ttf"),
             text_colour: s.colour("InterfaceTextColor", [255.0; 3]),
             value_size: s.number("InterfaceValuesFontSize", 1.0),
             song_info: s.flag("SongInfoEnabled", true),
             progress_bar: bar("SongProgressBar", [0.0; 3]),
             health_bar: bar("HealthBar", [0.0, 220.0, 80.0]),
+            combo_text: ComboText {
+                fill: fill(
+                    "PlayfieldComboTextColor",
+                    [255.0; 3],
+                    "PlayfieldComboTextOpacity",
+                    0.05,
+                ),
+                size: s.number("PlayfieldComboTextFontSize", 190.0),
+                down: s.number("PlayfieldComboTextVerticalPositionPercent", 25.0) / 100.0,
+            },
+            combo_ring: s.flag("LeftPanelComboRingEnabled", true).then(|| {
+                fill(
+                    "ComboRingColor",
+                    [0.0, 200.0, 200.0],
+                    "ComboRingOpacity",
+                    1.0,
+                )
+            }),
+            pauses: s.flag("LeftPanelPausesEnabled", true),
             grade: s.flag("LeftPanelGradeEnabled", true),
             accuracy: s.flag("LeftPanelAccuracyEnabled", true),
+            score: s.flag("RightPanelScoreEnabled", true),
+            points: s.flag("RightPanelPointsEnabled", true),
             misses: s.flag("RightPanelMissesEnabled", true),
             notes: s.flag("RightPanelNotesEnabled", true),
         }
@@ -349,19 +393,6 @@ impl Settings {
                 "cursor trail gradient",
             ),
             (
-                differs("PlayfieldComboTextOpacity", 0.05, 0.0),
-                "combo text",
-            ),
-            (
-                differs("PanelBackgroundOpacity", 0.5, 0.0),
-                "panel background",
-            ),
-            (differs("PanelGap", 30.0, 20.0), "panel gap"),
-            (self.flag("LeftPanelComboRingEnabled", true), "combo ring"),
-            (self.flag("LeftPanelPausesEnabled", true), "pause count"),
-            (self.flag("RightPanelScoreEnabled", true), "score"),
-            (self.flag("RightPanelPointsEnabled", true), "points"),
-            (
                 matches!(self.value("InterfaceLayout"), Some(Value::Array(a)) if !a.is_empty()),
                 "custom interface layout",
             ),
@@ -419,16 +450,25 @@ mod tests {
     }
 
     #[test]
+    fn panels_have_the_defaults_of_the_game() {
+        let p = Profile::default();
+        assert_eq!((p.panel_gap, p.panel_background.opacity), (30.0, 0.5));
+        assert!(p.pauses && p.score && p.points);
+        assert_eq!((p.combo_text.size, p.combo_text.down), (190.0, 0.25));
+        let ring = p.combo_ring.unwrap();
+        assert_eq!((ring.colour.x, ring.opacity), (0.0, 1.0));
+        let p = profile(json!({"LeftPanelComboRingEnabled": false, "PanelColorRed": 51}));
+        assert!(p.combo_ring.is_none());
+        assert_eq!(p.panel_background.colour, Vec3::new(0.2, 0.0, 0.0));
+    }
+
+    #[test]
     fn unsupported_settings_are_listed_only_when_used() {
-        let off = json!({
-            "PanelGap": 20, "PanelBackgroundOpacity": 0, "PlayfieldComboTextOpacity": 0,
-            "LeftPanelComboRingEnabled": false, "LeftPanelPausesEnabled": false,
-            "RightPanelScoreEnabled": false, "RightPanelPointsEnabled": false,
+        assert_eq!(Profile::default().unsupported, [""; 0]);
+        let on = json!({
+            "BloomShaderEnabled": {"Value": true},
+            "BackgroundImages": {"Value": [{"Fit": 1}]},
         });
-        assert_eq!(profile(off.clone()).unsupported, [""; 0]);
-        let mut on = off;
-        on["BloomShaderEnabled"] = json!({"Value": true});
-        on["BackgroundImages"] = json!({"Value": [{"Fit": 1}]});
         assert_eq!(
             profile(on).unsupported,
             ["background image placement", "bloom"]

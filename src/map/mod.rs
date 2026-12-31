@@ -31,6 +31,8 @@ pub struct Map {
     pub difficulty: u8,
     /// The mapper's own name for the difficulty, or else the standard one.
     pub difficulty_name: String,
+    /// The game's rating, or 0 if it isn't known.
+    pub star_rating: f64,
     /// Sorted by time. Notes at the same time keep their order in the file.
     pub notes: Vec<Note>,
     /// The encoded audio file, normally MP3 or OGG.
@@ -68,6 +70,7 @@ impl Map {
             mappers: map.mappers,
             difficulty: map.difficulty,
             difficulty_name: map.difficulty_name,
+            star_rating: map.star_rating,
             notes,
             audio,
         })

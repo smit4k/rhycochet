@@ -40,6 +40,8 @@ pub struct Tally {
     pub score: u64,
     /// From 0 to 1.
     pub health: f32,
+    /// How many sides the combo ring has.
+    ring_sides: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -72,6 +74,7 @@ impl Tally {
         combo: 0,
         score: 0,
         health: 1.0,
+        ring_sides: Ring::FEWEST_SIDES,
     };
 
     pub fn judged(&self) -> usize {
@@ -96,6 +99,52 @@ impl Tally {
             _ => Grade::F,
         })
     }
+}
+
+/// What the combo ring looks like. It gains a side for every so many hits in a
+/// row and each miss takes one away, which is based on rhythr's measurements of
+/// the game: https://github.com/KillerOp007/rhythr
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Ring {
+    pub sides: usize,
+    /// How much of it is filled, from 0 to 1.
+    pub filled: f32,
+    /// How far it is turned, in radians.
+    pub angle: f32,
+}
+
+impl Ring {
+    const FEWEST_SIDES: usize = 3;
+    const MOST_SIDES: usize = 8;
+    const HITS_PER_SIDE: usize = 8;
+    const FILL_MS: f64 = 150.0;
+    const DRAIN_MS: f64 = 250.0;
+    const WOBBLE_MS: f64 = 250.0;
+
+    fn sides(combo: usize) -> usize {
+        (Self::FEWEST_SIDES + combo / Self::HITS_PER_SIDE).min(Self::MOST_SIDES)
+    }
+
+    /// How much is filled once it has caught up.
+    fn filled(combo: usize) -> f32 {
+        if Self::sides(combo) == Self::MOST_SIDES {
+            return 1.0;
+        }
+        (combo % Self::HITS_PER_SIDE) as f32 / Self::HITS_PER_SIDE as f32
+    }
+}
+
+/// How many points a play is worth, from 0 to 1 for the accuracy. `stars` is the
+/// map's rating multiplied by the speed. This gives the same points as the
+/// scores in the game's database have.
+pub fn points(stars: f64, accuracy: f64) -> u64 {
+    if stars <= 0.0 || accuracy <= 0.0 {
+        return 0;
+    }
+    // Harder maps lose less for each miss.
+    let steepness = (100.0 - 12.0 * stars).max(5.0);
+    let skill = stars * 50.0 * (steepness * (accuracy - 1.0)).exp2();
+    (skill * skill / 1000.0).round() as u64 * 2
 }
 
 pub struct Results {
@@ -226,10 +275,12 @@ impl Results {
                 tally.hits += 1;
                 tally.combo += 1;
                 tally.score += SCORE * tally.combo as u64;
+                tally.ring_sides = tally.ring_sides.max(Ring::sides(tally.combo));
                 tally.health = (tally.health + HEALTH_GAINED).min(1.0);
             } else {
                 tally.misses += 1;
                 tally.combo = 0;
+                tally.ring_sides = (tally.ring_sides - 1).max(Ring::FEWEST_SIDES);
                 tally.health = (tally.health - HEALTH_LOST).max(0.0);
             }
             (time_ms, tally)
@@ -244,6 +295,45 @@ impl Results {
         let count = self.tallies.partition_point(|(then, _)| *then <= time_ms);
         let last = count.checked_sub(1).map(|i| self.tallies[i].1);
         last.unwrap_or(Tally::START)
+    }
+
+    pub fn ring(&self, time_ms: f64) -> Ring {
+        let count = self.tallies.partition_point(|(then, _)| *then <= time_ms);
+        let tallies = &self.tallies[..count];
+        let Some(&(last_ms, last)) = tallies.last() else {
+            return Ring {
+                sides: Ring::FEWEST_SIDES,
+                filled: 0.0,
+                angle: 0.0,
+            };
+        };
+        let mut ring = Ring {
+            sides: last.ring_sides,
+            filled: Ring::filled(last.combo),
+            angle: 0.0,
+        };
+        if last.combo == 0 {
+            // It keeps draining if there are more misses.
+            let last_hit = tallies.iter().rposition(|(_, tally)| tally.combo > 0);
+            if let Some(i) = last_hit {
+                let left = 1.0 - (time_ms - tallies[i + 1].0) / Ring::DRAIN_MS;
+                ring.filled = Ring::filled(tallies[i].1.combo) * left.max(0.0) as f32;
+            }
+            return ring;
+        }
+        let before = count.checked_sub(2).map_or(Tally::START, |i| tallies[i].1);
+        let since_ms = time_ms - last_ms;
+        if ring.filled < 1.0 {
+            // A new side starts it off empty again.
+            let previous = Ring::filled(before.combo).min(ring.filled);
+            let caught_up = (since_ms / Ring::FILL_MS).min(1.0) as f32;
+            ring.filled = previous + (ring.filled - previous) * caught_up;
+        }
+        if last.ring_sides > before.ring_sides && last.ring_sides < Ring::MOST_SIDES {
+            let done = (since_ms / Ring::WOBBLE_MS).min(1.0) as f32;
+            ring.angle = 0.12 * (done * 3.0 * std::f32::consts::PI).sin() * (1.0 - done);
+        }
+        ring
     }
 
     /// Whether a note is still there to be hit, once it has started to appear.
@@ -312,6 +402,37 @@ mod tests {
         assert_eq!(tally(99.0).grade(), None);
         assert_eq!(tally(233.0).grade(), Some(Grade::SS));
         assert_eq!(tally(455.0).grade(), Some(Grade::F));
+    }
+
+    #[test]
+    fn points_are_the_same_as_in_the_game() {
+        assert_eq!(points(1.2661 * 1.45, 1.000000), 16);
+        assert_eq!(points(3.1503 * 1.00, 1.000000), 50);
+        assert_eq!(points(3.4806 * 1.25, 0.937500), 2);
+        assert_eq!(points(8.9344 * 1.00, 0.722222), 58);
+        assert_eq!((points(0.0, 1.0), points(3.0, 0.0)), (0, 0));
+    }
+
+    #[test]
+    fn the_ring_fills_gains_sides_and_drains() {
+        let hits = (1..=17).map(|i| Outcome::Hit(f64::from(i) * 1000.0));
+        let misses = [Outcome::Missed(18000.0), Outcome::Missed(18100.0)];
+        let results = Results::new(hits.chain(misses).collect());
+        let ring = |time_ms| {
+            let ring = results.ring(time_ms);
+            (ring.sides, ring.filled)
+        };
+        assert_eq!(ring(0.0), (3, 0.0));
+        assert_eq!(ring(1075.0), (3, 0.0625));
+        assert_eq!(ring(7900.0), (3, 0.875));
+        assert_eq!(ring(8000.0), (4, 0.0));
+        assert_eq!(ring(17900.0), (5, 0.125));
+        assert_eq!(ring(18000.0), (4, 0.125));
+        assert_eq!(ring(18125.0), (3, 0.0625));
+        assert_eq!(ring(19000.0), (3, 0.0));
+        assert!(results.ring(8050.0).angle != 0.0 && results.ring(8300.0).angle == 0.0);
+        let long = Results::new((0..40).map(|i| Outcome::Hit(f64::from(i))).collect());
+        assert_eq!((long.ring(39.0).sides, long.ring(39.0).filled), (8, 1.0));
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! it to any texture, whether a window's or not.
 //!
 //! The game's source isn't available, so the numbers here that aren't settings
-//! were measured from a recording of it.
+//! were measured from recordings and screenshots of it.
 
 mod glow;
 mod players;

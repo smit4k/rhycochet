@@ -223,7 +223,7 @@ fn counting_score(player: &Player, time_ms: f64) -> u64 {
     (0..SAMPLES).map(score).sum::<u64>() / u64::from(SAMPLES)
 }
 
-fn with_commas(number: u64) -> String {
+pub(super) fn with_commas(number: u64) -> String {
     let digits = number.to_string();
     let mut text = String::new();
     for (i, digit) in digits.chars().enumerate() {

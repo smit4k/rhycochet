@@ -38,6 +38,7 @@ pub fn play(map: Map, performance: Performance, game: Game, show_hud: bool) -> R
     let mut stage = Stage::new(
         &map.notes,
         map.title.clone(),
+        map.star_rating,
         song.duration_ms(),
         game.profile.clone(),
         game.note_colours()?,

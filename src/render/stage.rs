@@ -9,12 +9,12 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Vec2, Vec3, Vec4};
 
 use super::glow::{Glow, Paint};
-use super::players::{self, add_list, add_out, cursor_scale, presence};
+use super::players::{self, add_list, add_out, cursor_scale, presence, with_commas};
 use super::text::{Alignment, Typesetter};
 use crate::changes::{Changes, Mod};
 use crate::dance::{self, Mover, START_MS};
 use crate::game::{Profile, Rays, Trail};
-use crate::judge::{Grade, Results, Tally};
+use crate::judge::{Grade, Results, Ring, Tally, points};
 use crate::knockout::{Player, Rule, knock_out};
 use crate::map::Note;
 use crate::replay::Replay;
@@ -27,16 +27,44 @@ const BORDER_SIZE: f32 = 2.8385;
 /// For a cursor with a scale of 1, including the space around it in its image.
 const CURSOR_SIZE: f32 = 0.2551;
 
-// Panels are attached to the edges of the border. Sizes of text are the width
-// and height of an em, as the game doesn't keep its proportions.
-const LABEL_SIZE: Vec2 = Vec2::new(0.0930, 0.0899);
+// Sizes of text are the width and height of an em, as the game doesn't keep its
+// proportions.
+const LABEL_SIZE: Vec2 = Vec2::new(0.0950, 0.0936);
 const LABEL_OPACITY: f32 = 160.0 / 255.0;
-const VALUE_SIZE: Vec2 = Vec2::new(0.1040, 0.0996);
-const TITLE_SIZE: Vec2 = Vec2::new(0.0954, 0.1034);
-const TIME_SIZE: Vec2 = Vec2::new(0.0940, 0.1037);
+const VALUE_SIZE: Vec2 = Vec2::new(0.1060, 0.1037);
+/// Once there are any.
+const MISSES_COLOUR: Vec3 = Vec3::new(252.0 / 255.0, 207.0 / 255.0, 211.0 / 255.0);
+const TITLE_SIZE: Vec2 = Vec2::new(0.0978, 0.1060);
+const TIME_SIZE: Vec2 = Vec2::new(0.0964, 0.1063);
 const TIME_OPACITY: f32 = 190.0 / 255.0;
-/// How far the middles of the side panels are from the border.
-const SIDE_CENTRE: f32 = 0.4252;
+/// What the game measures its panels in.
+const PANEL_UNIT: f32 = 0.00364;
+/// The height of the panels above and below the border.
+const PANEL_HEIGHT: f32 = 120.0 * PANEL_UNIT;
+const SIDE_SIZE: Vec2 = Vec2::new(220.0 * PANEL_UNIT, 800.0 * PANEL_UNIT);
+const SIDE_RADIUS: f32 = 20.0 * PANEL_UNIT;
+/// How far from the middle the first and last things in a side panel are, if
+/// they aren't any taller than a label and value.
+const SIDE_REACH: f32 = 1.002;
+/// How far above that the baselines of a label and value are.
+const LABEL_Y: f32 = 0.0425;
+const VALUE_Y: f32 = -0.1085;
+const GRADE_SIZE: Vec2 = Vec2::new(0.3326, 0.3117);
+// How much taller than a label and value these are.
+const GRADE_EXTRA: f32 = 0.03;
+const RING_EXTRA: f32 = 0.25;
+/// How far down the ring and its text are from where they would be.
+const RING_DOWN: f32 = 0.005;
+const RING_RADIUS: f32 = 0.278;
+/// Of the hole in it, relative to its own.
+const RING_HOLE: f32 = 0.8;
+const RING_OUTLINE: f32 = 0.984;
+const RING_TEXT_SCALE: f32 = 1.18;
+const EMPTY_RING_OPACITY: f32 = 0.14;
+/// The size of the combo in the playfield for each unit of its font size.
+const COMBO_TEXT_SCALE: f32 = 0.00162;
+/// How tall digits are, in ems.
+const DIGIT_HEIGHT: f32 = 0.705;
 const EMPTY_BAR_OPACITY: f32 = 40.0 / 255.0;
 
 /// How long there is something to show for once every note has gone.
@@ -73,6 +101,8 @@ pub struct Stage {
     skipped: usize,
     note_colours: Vec<Vec3>,
     title: String,
+    /// At the speed it is played at, or 0 if it isn't known.
+    stars: f64,
     /// Before any changes.
     song_length_ms: f64,
     profile: Profile,
@@ -284,6 +314,35 @@ impl Frame {
         self.quad(image, plane, min, max, [Vec2::ZERO, Vec2::ONE], colour);
     }
 
+    /// Draws the outline of a shape around the middle of a plane, filled
+    /// clockwise from the top.
+    fn ring(&mut self, plane: &Plane, ring: Ring, colour: Vec4) {
+        let corner = |i: usize, radius: f32| {
+            let turn = i as f32 / ring.sides as f32 * TAU + ring.angle;
+            Vec2::new(turn.sin(), turn.cos()) * RING_RADIUS * radius
+        };
+        // `hole` is how large the hole in it is.
+        let mut sides = |hole: f32, filled: f32, colour: Vec4| {
+            for i in 0..ring.sides {
+                let part = (filled * ring.sides as f32 - i as f32).min(1.0);
+                if part <= 0.0 {
+                    break;
+                }
+                let [outer, inner] = [1.0, hole].map(|radius| {
+                    let start = corner(i, radius);
+                    [start, start.lerp(corner(i + 1, radius), part)]
+                });
+                let corners = [outer[0], outer[1], inner[1], inner[0]]
+                    .map(|position| (plane.point(position), Vec2::splat(0.5)));
+                self.polygon(Image::None, corners, colour, Vec3::new(1.0, 1.0, 0.0));
+            }
+        };
+        let empty = colour.with_w(colour.w * EMPTY_RING_OPACITY);
+        sides(RING_HOLE, 1.0, empty);
+        sides(RING_OUTLINE, 1.0, empty);
+        sides(RING_HOLE, ring.filled, colour);
+    }
+
     /// Draws a rounded bar, or only the left part of one.
     fn bar(&mut self, plane: &Plane, shape: &BarShape, filled: f32, colour: Vec4) {
         let size = Vec2::new(shape.width, shape.top - shape.bottom);
@@ -304,7 +363,42 @@ impl Frame {
     }
 }
 
-/// `top` and `bottom` are distances from the edge that a panel is attached to.
+/// Everything that can be in the side panels, from top to bottom.
+enum Item {
+    Ring,
+    Grade,
+    Entry(&'static str, String, Vec3),
+}
+
+impl Item {
+    /// How much taller than a label and value it is.
+    fn extra(&self) -> f32 {
+        match self {
+            Self::Ring => RING_EXTRA,
+            Self::Grade => GRADE_EXTRA,
+            Self::Entry(..) => 0.0,
+        }
+    }
+}
+
+/// Where the middles of the things in a side panel are, which have equal spaces
+/// between them.
+fn spread(items: &[Item]) -> Vec<f32> {
+    if items.len() == 1 {
+        return vec![0.0];
+    }
+    let extra: f32 = items.iter().map(Item::extra).sum();
+    let step = (2.0 * SIDE_REACH - extra) / (items.len().max(2) - 1) as f32;
+    let mut top = SIDE_REACH;
+    let places = items.iter().map(|item| {
+        let middle = top - item.extra() / 2.0;
+        top -= item.extra() + step;
+        middle
+    });
+    places.collect()
+}
+
+/// `top` and `bottom` are distances from the middle of the panel it is in.
 struct BarShape {
     width: f32,
     top: f32,
@@ -313,15 +407,15 @@ struct BarShape {
 }
 
 const PROGRESS_BAR: BarShape = BarShape {
-    width: 2.656,
-    top: 0.1027,
-    bottom: 0.0664,
+    width: 2.723,
+    top: -0.1650,
+    bottom: -0.2015,
     radius: 0.010,
 };
 const HEALTH_BAR: BarShape = BarShape {
-    width: 2.668,
-    top: -0.0976,
-    bottom: -0.1473,
+    width: 2.735,
+    top: 0.1745,
+    bottom: 0.1225,
     radius: 0.013,
 };
 
@@ -360,10 +454,11 @@ fn watch(performance: &Performance, notes: &[Note]) -> (Vec<Player>, Option<Stri
 }
 
 impl Stage {
-    /// `notes` and `song_length_ms` are from before any changes.
+    /// `notes`, `star_rating` and `song_length_ms` are from before any changes.
     pub fn new(
         notes: &[Note],
         title: String,
+        star_rating: f64,
         song_length_ms: f64,
         profile: Profile,
         note_colours: Vec<Vec3>,
@@ -389,6 +484,7 @@ impl Stage {
             skipped,
             note_colours,
             title,
+            stars: star_rating * f64::from(changes.speed),
             song_length_ms,
             profile,
             cursors: Vec::new(),
@@ -561,6 +657,7 @@ impl Stage {
             pixels_per_unit,
         };
         if self.show_hud {
+            self.add_combo_text(&mut frame, &mut writer, &playfield, time_ms);
             self.add_panels(&mut frame, &mut writer, &playfield, time_ms);
         }
         let copies: Vec<_> = (0..mirror)
@@ -731,29 +828,33 @@ impl Stage {
         }
     }
 
-    /// Adds everything around the playfield. Panels tilt towards the camera.
+    /// Adds everything around the playfield. The outer edges of the panels tilt
+    /// towards the camera, around the middle of each.
     fn add_panels(&self, frame: &mut Frame, writer: &mut Writer, playfield: &Plane, time_ms: f64) {
         let profile = &self.profile;
         let (sin, cos) = profile.panel_angle.sin_cos();
-        let edge = |direction: Vec2| Plane {
-            origin: playfield.point(direction * BORDER_SIZE / 2.0),
-            ..*playfield
+        let panel = |direction: Vec2, size: f32| {
+            let distance = BORDER_SIZE / 2.0 + profile.panel_gap * PANEL_UNIT + size / 2.0;
+            Plane {
+                origin: playfield.point(direction * distance),
+                ..*playfield
+            }
         };
         let top = Plane {
             up: Vec3::new(0.0, cos, sin),
-            ..edge(Vec2::Y)
+            ..panel(Vec2::Y, PANEL_HEIGHT)
         };
         let bottom = Plane {
             up: Vec3::new(0.0, cos, -sin),
-            ..edge(Vec2::NEG_Y)
+            ..panel(Vec2::NEG_Y, PANEL_HEIGHT)
         };
         let left = Plane {
             right: Vec3::new(cos, 0.0, -sin),
-            ..edge(Vec2::NEG_X)
+            ..panel(Vec2::NEG_X, SIDE_SIZE.x)
         };
         let right = Plane {
             right: Vec3::new(cos, 0.0, sin),
-            ..edge(Vec2::X)
+            ..panel(Vec2::X, SIDE_SIZE.x)
         };
 
         let text_colour = |opacity| profile.text_colour.extend(opacity);
@@ -773,12 +874,12 @@ impl Stage {
         let song_ms = self.performance.changes.song_ms(time_ms);
         let elapsed_ms = song_ms.clamp(0.0, self.song_length_ms);
         if profile.song_info {
-            let title = Vec2::new(0.0, 0.3411);
+            let title = Vec2::new(0.0, 0.0760);
             text(frame, &top, &self.title, title, TITLE_SIZE, 1.0);
             let times = [elapsed_ms, self.song_length_ms]
                 .map(format_time)
                 .join(" / ");
-            let position = Vec2::new(0.0, 0.1703);
+            let position = Vec2::new(0.0, -0.0985);
             text(frame, &top, &times, position, TIME_SIZE, TIME_OPACITY);
         }
         if let Some(bar) = profile.progress_bar {
@@ -809,55 +910,162 @@ impl Stage {
             frame.bar(&bottom, &HEALTH_BAR, tally.health, colour);
         }
 
-        let opacity = profile.panel_opacity;
-        let mut entry = |plane: &Plane, x, heights: [f32; 2], label: &str, value: &str| {
-            let [label_y, value_y] = heights.map(|y| Vec2::new(x, y));
-            text(
-                frame,
-                plane,
-                label,
-                label_y,
-                LABEL_SIZE,
-                LABEL_OPACITY * opacity,
-            );
-            let size = VALUE_SIZE * profile.value_size;
-            text(frame, plane, value, value_y, size, opacity);
-        };
-        const UPPER: [f32; 2] = [1.0154, 0.8707];
-        const LOWER: [f32; 2] = [-0.9224, -1.0671];
+        let entry = |label, value| Item::Entry(label, value, profile.text_colour);
+        let accuracy = tally.accuracy();
+        let before_first = || "--".to_owned();
+        let mut items = Vec::new();
+        if profile.combo_ring.is_some() {
+            items.push(Item::Ring);
+        }
+        if profile.pauses {
+            // Replays don't say when they were paused.
+            items.push(entry("PAUSES", "0".to_owned()));
+        }
+        if profile.grade {
+            items.push(Item::Grade);
+        }
         if profile.accuracy {
-            let accuracy = tally.accuracy();
-            let accuracy = accuracy.map_or("--".to_owned(), format_accuracy);
-            entry(&left, -SIDE_CENTRE, LOWER, "ACCURACY", &accuracy);
+            let accuracy = accuracy.map_or_else(before_first, format_accuracy);
+            items.push(entry("ACCURACY", accuracy));
+        }
+        self.add_side(frame, writer, &left, &items, time_ms);
+
+        items.clear();
+        if profile.score {
+            items.push(entry("SCORE", with_commas(tally.score)));
+        }
+        if profile.points {
+            let points = accuracy.map(|accuracy| points(self.stars, accuracy).to_string());
+            items.push(entry("POINTS", points.unwrap_or_else(before_first)));
         }
         if profile.misses {
-            entry(
-                &right,
-                SIDE_CENTRE,
-                UPPER,
-                "MISSES",
-                &tally.misses.to_string(),
-            );
+            let colour = match tally.misses {
+                0 => profile.text_colour,
+                _ => MISSES_COLOUR,
+            };
+            items.push(Item::Entry("MISSES", tally.misses.to_string(), colour));
         }
         if profile.notes {
-            entry(
-                &right,
-                SIDE_CENTRE,
-                LOWER,
-                "NOTES",
-                &format!("{}/{}", tally.hits, tally.judged()),
-            );
+            let notes = format!("{}/{}", tally.hits, tally.judged());
+            items.push(entry("NOTES", notes));
         }
-        self.add_grade(frame, &left, tally.grade());
+        self.add_side(frame, writer, &right, &items, time_ms);
     }
 
-    fn add_grade(&self, frame: &mut Frame, panel: &Plane, grade: Option<Grade>) {
-        if let Some(grade) = grade.filter(|_| self.profile.grade) {
-            let position = Vec2::new(-0.4247, 0.9538);
-            let size = Vec2::new(0.3194, 0.2993);
-            let colour = Vec3::ONE.extend(self.profile.panel_opacity);
-            frame.image(Image::Grade(grade), panel, position, size, colour);
+    /// Adds one of the side panels, unless there is nothing in it.
+    fn add_side(
+        &self,
+        frame: &mut Frame,
+        writer: &mut Writer,
+        panel: &Plane,
+        items: &[Item],
+        time_ms: f64,
+    ) {
+        if items.is_empty() {
+            return;
         }
+        let profile = &self.profile;
+        let opacity = profile.panel_opacity;
+        let background = profile.panel_background;
+        let shape = BarShape {
+            width: SIDE_SIZE.x,
+            top: SIDE_SIZE.y / 2.0,
+            bottom: -SIDE_SIZE.y / 2.0,
+            radius: SIDE_RADIUS,
+        };
+        let colour = background.colour.extend(background.opacity * opacity);
+        frame.bar(panel, &shape, 1.0, colour);
+
+        let tally = self.results.at(time_ms);
+        let value_size = VALUE_SIZE * profile.value_size;
+        for (item, y) in items.iter().zip(spread(items)) {
+            let mut text = |frame: &mut Frame, text: &str, y, size, colour: Vec3, opacity| {
+                let position = Vec2::new(0.0, y);
+                writer.text(
+                    frame,
+                    panel,
+                    text,
+                    position,
+                    0.5,
+                    size,
+                    colour.extend(opacity),
+                );
+            };
+            match item {
+                Item::Entry(label, value, colour) => {
+                    let label_opacity = LABEL_OPACITY * opacity;
+                    let label_colour = profile.text_colour;
+                    text(
+                        frame,
+                        label,
+                        y + LABEL_Y,
+                        LABEL_SIZE,
+                        label_colour,
+                        label_opacity,
+                    );
+                    text(frame, value, y + VALUE_Y, value_size, *colour, opacity);
+                }
+                Item::Grade => self.add_grade(frame, panel, y, tally.grade()),
+                Item::Ring => {
+                    let y = y - RING_DOWN;
+                    let plane = Plane {
+                        origin: panel.point(Vec2::Y * y),
+                        ..*panel
+                    };
+                    if let Some(fill) = profile.combo_ring {
+                        let colour = fill.colour.extend(fill.opacity * opacity);
+                        frame.ring(&plane, self.results.ring(time_ms), colour);
+                    }
+                    let size = value_size * RING_TEXT_SCALE;
+                    let y = y - size.y * DIGIT_HEIGHT / 2.0;
+                    let combo = format!("{}x", tally.combo);
+                    text(frame, &combo, y, size, profile.text_colour, opacity);
+                }
+            }
+        }
+    }
+
+    fn add_grade(&self, frame: &mut Frame, panel: &Plane, y: f32, grade: Option<Grade>) {
+        // While playing, the game only goes down to a D.
+        let grade = grade.map(|grade| match grade {
+            Grade::F => Grade::D,
+            _ => grade,
+        });
+        if let Some(grade) = grade {
+            let colour = Vec3::ONE.extend(self.profile.panel_opacity);
+            let position = Vec2::new(0.0, y);
+            frame.image(Image::Grade(grade), panel, position, GRADE_SIZE, colour);
+        }
+    }
+
+    /// Adds the large combo in the playfield, which isn't there at 0.
+    fn add_combo_text(
+        &self,
+        frame: &mut Frame,
+        writer: &mut Writer,
+        playfield: &Plane,
+        time_ms: f64,
+    ) {
+        let text = self.profile.combo_text;
+        let combo = self.results.at(time_ms).combo;
+        // In a knockout it wouldn't be anyone's.
+        if combo == 0 || text.fill.opacity <= 0.0 || !self.players.is_empty() {
+            return;
+        }
+        let size = text.size * COMBO_TEXT_SCALE;
+        let middle = BORDER_SIZE * (0.5 - text.down);
+        let position = Vec2::new(0.0, middle - size * DIGIT_HEIGHT / 2.0);
+        let colour = text.fill.colour.extend(text.fill.opacity);
+        let size = Vec2::splat(size);
+        writer.text(
+            frame,
+            playfield,
+            &combo.to_string(),
+            position,
+            0.5,
+            size,
+            colour,
+        );
     }
 }
 
@@ -1053,6 +1261,7 @@ mod tests {
         Stage::new(
             &notes.collect::<Vec<_>>(),
             "Title".to_owned(),
+            3.0,
             song_length_ms,
             Profile::default(),
             vec![Vec3::X, Vec3::Y],
@@ -1192,11 +1401,54 @@ mod tests {
         let stage = stage(&[1000], 0.0);
         let has_grade = |time_ms| {
             let mut frame = Frame::default();
-            stage.add_grade(&mut frame, &PLAYFIELD, stage.results.at(time_ms).grade());
+            stage.add_grade(
+                &mut frame,
+                &PLAYFIELD,
+                0.0,
+                stage.results.at(time_ms).grade(),
+            );
             !frame.draws.is_empty()
         };
         assert!(!has_grade(999.0));
         assert!(has_grade(1000.0));
+    }
+
+    #[test]
+    fn side_panels_spread_out_what_is_in_them() {
+        let entry = || Item::Entry("", String::new(), Vec3::ONE);
+        assert_eq!(spread(&[entry()]), [0.0]);
+        assert_eq!(spread(&[entry(), entry()]), [SIDE_REACH, -SIDE_REACH]);
+        let places = spread(&[Item::Ring, entry(), Item::Grade, entry()]);
+        assert!(places[0] < SIDE_REACH && (places[3] + SIDE_REACH).abs() < 1e-5);
+        let gap = |i: usize, extra: f32| places[i] - places[i + 1] - extra / 2.0;
+        assert!((gap(0, RING_EXTRA) - gap(1, GRADE_EXTRA)).abs() < 1e-5);
+        assert!((gap(1, GRADE_EXTRA) - gap(2, GRADE_EXTRA)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn rings_have_as_many_sides_as_are_filled() {
+        let vertices = |filled| {
+            let mut frame = Frame::default();
+            let ring = Ring {
+                sides: 4,
+                filled,
+                angle: 0.0,
+            };
+            frame.ring(&PLAYFIELD, ring, Vec4::ONE);
+            // Without the empty part and its outline.
+            frame.vertices.split_off(2 * 4 * 6)
+        };
+        assert!(vertices(0.0).is_empty());
+        assert_eq!(vertices(1.0).len(), 4 * 6);
+        let part = vertices(0.375);
+        assert_eq!(part.len(), 2 * 6);
+        // It goes clockwise from the top, and ends halfway along the second side.
+        let close = |vertex: &Vertex, x: f32, y: f32| {
+            let position = Vec3::from(vertex.position) / RING_RADIUS;
+            position.abs_diff_eq(Vec3::new(x, y, 0.0), 1e-5)
+        };
+        assert!(close(&part[0], 0.0, 1.0) && close(&part[1], 1.0, 0.0));
+        assert!(close(&part[7], 0.5, -0.5));
     }
 
     #[test]

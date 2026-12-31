@@ -317,6 +317,7 @@ fn main() -> Result<()> {
             let mut stage = Stage::new(
                 &map.notes,
                 map.title,
+                map.star_rating,
                 song.duration_ms(),
                 game.profile.clone(),
                 game.note_colours()?,

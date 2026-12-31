@@ -67,6 +67,7 @@ fn parse_v1(mut r: Reader) -> Result<Map> {
         mappers,
         difficulty,
         difficulty_name: standard_difficulty(difficulty),
+        star_rating: 0.0,
         notes,
         audio,
     })
@@ -86,7 +87,7 @@ fn parse_v2(mut r: Reader) -> Result<Map> {
     r.u32()?; // note count; the marker definitions tell us which are notes
     let marker_count = r.u32()?;
     let difficulty = r.u8()?;
-    r.u16()?; // star rating, unused
+    r.u16()?; // star rating, which isn't the one the game has now
     let has_audio = r.bool()?;
     r.bool()?; // has cover
     r.bool()?; // requires a mod
@@ -126,6 +127,7 @@ fn parse_v2(mut r: Reader) -> Result<Map> {
         mappers,
         difficulty,
         difficulty_name: custom_difficulty.unwrap_or_else(|| standard_difficulty(difficulty)),
+        star_rating: 0.0,
         notes,
         audio,
     })

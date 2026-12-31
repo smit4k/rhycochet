@@ -144,10 +144,14 @@ impl Playing {
                 .get_or_insert_with(|| display.gpu.picture(width, height))
         });
         let (device, queue) = (&display.gpu.device, &display.gpu.queue);
+        // Everything is submitted at once, as doing so takes a while.
+        let mut encoder = device.create_command_encoder(&Default::default());
         let Scene { renderer, stage } = &mut self.scene;
-        renderer.draw(device, queue, picture.unwrap_or(target), stage, time_ms);
+        let map_target = picture.unwrap_or(target);
+        renderer.draw(device, queue, &mut encoder, map_target, stage, time_ms);
 
         if picture.is_none() && !self.graphics.show_fps {
+            queue.submit([encoder.finish()]);
             return;
         }
         let scale = display.window.scale_factor() as f32;
@@ -176,7 +180,9 @@ impl Playing {
                 ui.text(text, x + VALUES_LEFT, y, Align::Left, width, value);
             }
         }
-        ui.draw(device, queue, target, picture, picture.map(|_| Vec4::W));
+        let background = picture.map(|_| Vec4::W);
+        ui.draw(device, queue, &mut encoder, target, picture, background);
+        queue.submit([encoder.finish()]);
     }
 }
 
@@ -389,8 +395,16 @@ impl Running {
         if let Some(vsync) = self.changed_vsync.take() {
             self.display.set_vsync(vsync);
         }
-        self.display.window.request_redraw();
+        if !self.draws_directly() {
+            self.display.window.request_redraw();
+        }
         Ok(())
+    }
+
+    /// Whether to draw without asking Windows to be told to, which takes longer.
+    /// A window needs that to not freeze while it is being moved.
+    fn draws_directly(&self) -> bool {
+        self.playing.is_some() && self.display.window.fullscreen().is_some()
     }
 
     /// Plays what is selected in the launcher.
@@ -514,7 +528,14 @@ impl ApplicationHandler<Message> for App {
     /// is being dropped, so this makes sure that there is always another.
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         const CHECK: Duration = Duration::from_millis(10);
-        if let Some(running) = &self.running {
+        let Some(running) = &mut self.running else {
+            return;
+        };
+        if running.draws_directly() {
+            event_loop.set_control_flow(ControlFlow::Poll);
+            let result = running.redraw(event_loop);
+            self.attempt(event_loop, |_| result);
+        } else {
             running.display.window.request_redraw();
             event_loop.set_control_flow(ControlFlow::wait_duration(CHECK));
         }
@@ -556,6 +577,13 @@ fn with_icon(
         .with_taskbar_icon(icon(32))
 }
 
+/// How many frames can be queued up. Each is one that the picture is behind by,
+/// which matters when they wait for the screen. Without vertical sync they are
+/// so short that it is better for the GPU to always have something to do.
+fn frame_latency(vsync: bool) -> u32 {
+    if vsync { 1 } else { 2 }
+}
+
 /// A window and what is needed to draw to it.
 pub struct Display {
     pub window: Arc<Window>,
@@ -589,8 +617,7 @@ impl Display {
             config.format = format;
         }
         config.present_mode = wgpu::PresentMode::AutoVsync;
-        // Every frame queued up is a frame that the picture is behind by.
-        config.desired_maximum_frame_latency = 1;
+        config.desired_maximum_frame_latency = frame_latency(true);
         let gpu = Gpu::new(&adapter, config.format).await?;
         surface.configure(&gpu.device, &config);
 
@@ -619,6 +646,7 @@ impl Display {
         };
         if self.config.present_mode != mode {
             self.config.present_mode = mode;
+            self.config.desired_maximum_frame_latency = frame_latency(on);
             self.surface.configure(&self.gpu.device, &self.config);
         }
     }

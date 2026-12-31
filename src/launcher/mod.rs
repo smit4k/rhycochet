@@ -898,15 +898,19 @@ impl Launcher {
         self.check_recording();
         self.open_dropped(display);
         let (action, preview_size) = self.view(ui, size);
-        self.draw_preview(display, preview_size);
+        let (device, queue) = (&display.gpu.device, &display.gpu.queue);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        self.draw_preview(display, &mut encoder, preview_size);
         let preview = self.stage.as_ref().and(self.preview.as_ref());
         ui.draw(
-            &display.gpu.device,
-            &display.gpu.queue,
+            device,
+            queue,
+            &mut encoder,
             target,
             preview,
             Some(BACKGROUND),
         );
+        queue.submit([encoder.finish()]);
 
         let result = match action {
             Some(Action::Select(path)) => self.select(&path),
@@ -996,7 +1000,12 @@ impl Launcher {
         start
     }
 
-    fn draw_preview(&mut self, display: &Display, [width, height]: [u32; 2]) {
+    fn draw_preview(
+        &mut self,
+        display: &Display,
+        encoder: &mut wgpu::CommandEncoder,
+        [width, height]: [u32; 2],
+    ) {
         // It repeats, leaving out any silence at the start.
         let time_ms = self.preview_ms();
         let (Some(renderer), Some(stage)) = (&mut self.renderer, &self.stage) else {
@@ -1008,7 +1017,7 @@ impl Launcher {
         };
         let texture = self.preview.insert(texture);
         let (device, queue) = (&display.gpu.device, &display.gpu.queue);
-        renderer.draw(device, queue, texture, stage, time_ms);
+        renderer.draw(device, queue, encoder, texture, stage, time_ms);
     }
 
     /// Hands over what is needed to play the selected map. It has to be given

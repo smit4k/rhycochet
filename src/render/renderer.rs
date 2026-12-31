@@ -5,7 +5,7 @@ use glam::{Mat4, Vec2, Vec3};
 use image::RgbaImage;
 use image::imageops::{self, FilterType};
 
-use super::stage::{Draw, Image, Vertex, View};
+use super::stage::{Draw, Frame, Image, TrailDot, Vertex, View};
 use super::text::{ATLAS_SIZE, Typesetter};
 use super::{Stage, glow};
 use crate::game::{Game, Profile};
@@ -13,15 +13,15 @@ use crate::judge::Grade;
 
 pub struct Renderer {
     typesetter: Typesetter,
-    textured: wgpu::RenderPipeline,
-    plain: wgpu::RenderPipeline,
+    pipelines: Pipelines,
     /// The same, but for on top of the finished picture.
-    over: [wgpu::RenderPipeline; 2],
+    over: Pipelines,
     projection: wgpu::Buffer,
     projection_bind_group: wgpu::BindGroup,
     images: Images,
     glyphs: wgpu::Texture,
     vertices: DynamicBuffer,
+    dots: DynamicBuffer,
     /// For smooth edges. If this is 1 then nothing is multisampled.
     samples: u32,
     /// Remade whenever the size of the target changes.
@@ -29,10 +29,17 @@ pub struct Renderer {
     layers: Layers,
 }
 
+/// For everything that can be in a frame.
+struct Pipelines {
+    textured: wgpu::RenderPipeline,
+    plain: wgpu::RenderPipeline,
+    dots: wgpu::RenderPipeline,
+}
+
 /// For adding cursors to each other, which is done like danser-go does.
 struct Layers {
     /// Draws a cursor by itself.
-    draw: wgpu::RenderPipeline,
+    draw: Pipelines,
     /// Adds it to the others.
     add: wgpu::RenderPipeline,
     /// Puts them all on top of the picture.
@@ -225,10 +232,24 @@ impl Renderer {
             immediate_size: 0,
         });
         let shader = device.create_shader_module(wgpu::include_wgsl!("shader.wgsl"));
-        let pipeline = |fragment, format, samples, blend| {
-            create_pipeline(device, format, samples, &layout, &shader, fragment, blend)
+        let pipeline = |[vertex, fragment]: [&str; 2], format, samples, blend| {
+            let entry_points = [vertex, fragment];
+            create_pipeline(
+                device,
+                format,
+                samples,
+                &layout,
+                &shader,
+                entry_points,
+                blend,
+            )
         };
         const NORMAL: wgpu::BlendState = wgpu::BlendState::ALPHA_BLENDING;
+        let pipelines = |format, samples| Pipelines {
+            textured: pipeline(["vertex", "textured"], format, samples, NORMAL),
+            plain: pipeline(["vertex", "plain"], format, samples, NORMAL),
+            dots: pipeline(["dot", "textured"], format, samples, NORMAL),
+        };
         let add = wgpu::BlendComponent {
             src_factor: wgpu::BlendFactor::SrcAlpha,
             dst_factor: wgpu::BlendFactor::One,
@@ -242,13 +263,12 @@ impl Renderer {
         Ok(Self {
             typesetter: Typesetter::new(vec![Box::new(font)], Vec::new())
                 .with_context(|| format!("could not use {}", profile.font))?,
-            textured: pipeline("textured", format, samples, NORMAL),
-            plain: pipeline("plain", format, samples, NORMAL),
-            over: ["textured", "plain"].map(|name| pipeline(name, format, 1, NORMAL)),
+            pipelines: pipelines(format, samples),
+            over: pipelines(format, 1),
             layers: Layers {
-                draw: pipeline("textured", LAYER_FORMAT, 1, NORMAL),
-                add: pipeline("copy", LAYER_FORMAT, 1, add),
-                finish: pipeline("copy", format, 1, on_top),
+                draw: pipelines(LAYER_FORMAT, 1),
+                add: pipeline(["cover", "copy"], LAYER_FORMAT, 1, add),
+                finish: pipeline(["cover", "copy"], format, 1, on_top),
                 image_layout,
                 sampler,
                 textures: None,
@@ -265,16 +285,19 @@ impl Renderer {
             images,
             glyphs,
             vertices: DynamicBuffer::new(device),
+            dots: DynamicBuffer::new(device),
             samples,
             multisampled: None,
         })
     }
 
-    /// Draws one moment.
+    /// Draws one moment once `encoder` is submitted, which has to be before this
+    /// is used again.
     pub fn draw(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::Texture,
         stage: &Stage,
         time_ms: f64,
@@ -307,6 +330,7 @@ impl Renderer {
         let frame = stage.frame(&mut self.typesetter, view, sizes, time_ms);
         upload_glyphs(queue, &mut self.typesetter, &self.glyphs);
         self.vertices.write(device, queue, &frame.vertices);
+        self.dots.write::<TrailDot>(device, queue, &frame.dots);
         let projection = perspective(stage.vertical_fov(), view.width / view.height, 0.05, 1000.0);
         queue.write_buffer(&self.projection, 0, bytemuck::bytes_of(&projection));
 
@@ -319,42 +343,42 @@ impl Renderer {
             (&target, None, wgpu::StoreOp::Store)
         };
         let [r, g, b] = stage.background_colour().as_dvec3().to_array();
-        let mut encoder = device.create_command_encoder(&Default::default());
         let background = wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a: 1.0 });
-        let mut pass = begin_pass(&mut encoder, view, resolve_target, background, store);
-        pass.set_bind_group(0, &self.projection_bind_group, &[]);
-        pass.set_vertex_buffer(0, self.vertices.buffer.slice(..));
-        for draw in frame.draws {
-            let image = self.images.get(draw.image);
-            pass.set_pipeline(if image.is_some() {
-                &self.textured
-            } else {
-                &self.plain
-            });
-            // Plain colours don't use an image, but one has to be set.
-            pass.set_bind_group(1, image.unwrap_or(&self.images.glyphs), &[]);
-            pass.draw(draw.vertices, 0..1);
-        }
+        let mut pass = begin_pass(encoder, view, resolve_target, background, store);
+        self.draw_each(&mut pass, &self.pipelines, &frame.draws);
         drop(pass);
         if !frame.glowing.is_empty() {
-            let area = |draws: &[Draw]| screen_area(draws, &frame.vertices, &projection, size);
+            let area = |draws: &[Draw]| screen_area(draws, &frame, &projection, size);
             let areas = frame.glowing.iter().map(|draws| area(draws));
             let areas: Vec<_> = areas.collect();
-            self.draw_glowing(device, &mut encoder, &target, size, &frame.glowing, &areas);
+            self.draw_glowing(device, encoder, &target, size, &frame.glowing, &areas);
         }
         if !frame.over.is_empty() {
             let store = wgpu::StoreOp::Store;
-            let mut pass = begin_pass(&mut encoder, &target, None, wgpu::LoadOp::Load, store);
-            pass.set_bind_group(0, &self.projection_bind_group, &[]);
-            pass.set_vertex_buffer(0, self.vertices.buffer.slice(..));
-            for draw in frame.over {
-                let image = self.images.get(draw.image);
-                pass.set_pipeline(&self.over[usize::from(image.is_none())]);
-                pass.set_bind_group(1, image.unwrap_or(&self.images.glyphs), &[]);
-                pass.draw(draw.vertices, 0..1);
-            }
+            let mut pass = begin_pass(encoder, &target, None, wgpu::LoadOp::Load, store);
+            self.draw_each(&mut pass, &self.over, &frame.over);
         }
-        queue.submit([encoder.finish()]);
+    }
+
+    fn draw_each(&self, pass: &mut wgpu::RenderPass, pipelines: &Pipelines, draws: &[Draw]) {
+        pass.set_bind_group(0, &self.projection_bind_group, &[]);
+        for draw in draws {
+            let image = self.images.get(draw.image);
+            // Plain colours don't use an image, but one has to be set.
+            pass.set_bind_group(1, image.unwrap_or(&self.images.glyphs), &[]);
+            if draw.image == Image::GlowTrail {
+                pass.set_pipeline(&pipelines.dots);
+                pass.set_vertex_buffer(0, self.dots.buffer.slice(..));
+                pass.draw(0..6, draw.vertices.clone());
+                continue;
+            }
+            pass.set_pipeline(match image {
+                Some(_) => &pipelines.textured,
+                None => &pipelines.plain,
+            });
+            pass.set_vertex_buffer(0, self.vertices.buffer.slice(..));
+            pass.draw(draw.vertices.clone(), 0..1);
+        }
     }
 
     /// Adds cursors to each other, and then puts them on top of `target`.
@@ -382,14 +406,7 @@ impl Renderer {
         };
         for (i, (draws, &[x, y, width, height])) in cursors.iter().zip(areas).enumerate() {
             let mut pass = begin_pass(encoder, &one, None, clear, store);
-            pass.set_pipeline(&self.layers.draw);
-            pass.set_bind_group(0, &self.projection_bind_group, &[]);
-            pass.set_vertex_buffer(0, self.vertices.buffer.slice(..));
-            for draw in draws {
-                let image = self.images.get(draw.image);
-                pass.set_bind_group(1, image.unwrap_or(&self.images.glyphs), &[]);
-                pass.draw(draw.vertices.clone(), 0..1);
-            }
+            self.draw_each(&mut pass, &self.layers.draw, draws);
             drop(pass);
 
             let load = if i == 0 { clear } else { wgpu::LoadOp::Load };
@@ -425,20 +442,23 @@ fn begin_pass<'a>(
 
 /// The part of the screen that something is in, as its left, top, width and
 /// height in pixels. It has to be the same distance from the camera everywhere.
-fn screen_area(
-    draws: &[Draw],
-    vertices: &[Vertex],
-    projection: &Mat4,
-    size: wgpu::Extent3d,
-) -> [u32; 4] {
-    let vertices = draws.iter().flat_map(|draw| {
-        let [start, end] = [draw.vertices.start, draw.vertices.end].map(|i| i as usize);
-        &vertices[start..end]
-    });
+fn screen_area(draws: &[Draw], frame: &Frame, projection: &Mat4, size: wgpu::Extent3d) -> [u32; 4] {
     let (mut min, mut max) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
-    for vertex in vertices {
-        let position = Vec3::from(vertex.position);
-        (min, max) = (min.min(position), max.max(position));
+    let mut include = |position: [f32; 3], radius: f32| {
+        let (position, radius) = (Vec3::from(position), Vec3::new(radius, radius, 0.0));
+        (min, max) = (min.min(position - radius), max.max(position + radius));
+    };
+    for draw in draws {
+        let range = draw.vertices.start as usize..draw.vertices.end as usize;
+        if draw.image == Image::GlowTrail {
+            for dot in &frame.dots[range] {
+                include(dot.position, dot.radius);
+            }
+        } else {
+            for vertex in &frame.vertices[range] {
+                include(vertex.position, 0.0);
+            }
+        }
     }
     if !min.is_finite() {
         return [0; 4];
@@ -480,7 +500,7 @@ fn create_pipeline(
     samples: u32,
     layout: &wgpu::PipelineLayout,
     shader: &wgpu::ShaderModule,
-    fragment: &str,
+    [vertex, fragment]: [&str; 2],
     blend: wgpu::BlendState,
 ) -> wgpu::RenderPipeline {
     let buffers = [Some(wgpu::VertexBufferLayout {
@@ -490,10 +510,16 @@ fn create_pipeline(
             0 => Float32x3, 1 => Float32x2, 2 => Float32x4, 3 => Float32x3
         ],
     })];
-    // Copying doesn't need any.
-    let (vertex, buffers) = match fragment {
-        "copy" => ("cover", &[][..]),
-        _ => ("vertex", &buffers[..]),
+    let dots = [Some(wgpu::VertexBufferLayout {
+        array_stride: size_of::<TrailDot>() as u64,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32, 2 => Float32x4],
+    })];
+    let buffers = match vertex {
+        "vertex" => &buffers[..],
+        "dot" => &dots[..],
+        // Covering everything doesn't need any.
+        _ => &[],
     };
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(fragment),

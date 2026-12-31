@@ -154,9 +154,20 @@ pub struct Vertex {
     pub rounding: [f32; 3],
 }
 
+/// A part of a trail, which is an image that always faces the camera.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct TrailDot {
+    pub position: [f32; 3],
+    pub radius: f32,
+    /// sRGB.
+    pub colour: [f32; 4],
+}
+
 /// Consecutive triangles with the same image.
 pub struct Draw {
     pub image: Image,
+    /// For [`Image::GlowTrail`], which of the dots instead.
     pub vertices: Range<u32>,
 }
 
@@ -164,6 +175,7 @@ pub struct Draw {
 #[derive(Default)]
 pub struct Frame {
     pub vertices: Vec<Vertex>,
+    pub dots: Vec<TrailDot>,
     pub draws: Vec<Draw>,
     /// Cursors that glow and so get brighter where they overlap each other, on
     /// top of everything else. Each is drawn by itself first.
@@ -1121,10 +1133,22 @@ fn add_glow(
     copy: usize,
     scale: f32,
 ) {
-    for dot in glow.dots(time_ms, copy) {
-        let size = Vec2::splat(dot.radius * 2.0 * scale);
-        let colour = dot.colour.extend(dot.opacity);
-        frame.image(Image::GlowTrail, playfield, dot.position, size, colour);
+    let start = frame.dots.len() as u32;
+    glow.dots(time_ms, copy, |dot| {
+        if dot.opacity > 0.0 {
+            frame.dots.push(TrailDot {
+                position: playfield.point(dot.position).into(),
+                radius: dot.radius * scale,
+                colour: dot.colour.extend(dot.opacity).into(),
+            });
+        }
+    });
+    let end = frame.dots.len() as u32;
+    if end > start {
+        frame.draws.push(Draw {
+            image: Image::GlowTrail,
+            vertices: start..end,
+        });
     }
     let size = Vec2::splat(glow.radius() * 2.0 * scale);
     let colour = glow.colour(time_ms, copy).extend(1.0);

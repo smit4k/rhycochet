@@ -409,13 +409,14 @@ impl Ui {
         size.max(Vec2::ONE).as_uvec2().into()
     }
 
-    /// Draws everything since `begin`. If room was left for a picture, that is
+    /// Draws everything since `begin` once `encoder` is submitted. If room was left for a picture, that is
     /// where `picture` goes. Without a background, it goes on top of what is
     /// there already.
     pub fn draw(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::Texture,
         picture: Option<&wgpu::Texture>,
         background: Option<Vec4>,
@@ -434,7 +435,6 @@ impl Ui {
             let [r, g, b, a] = colour.as_dvec4().to_array();
             wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a })
         });
-        let mut encoder = device.create_command_encoder(&Default::default());
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("ui"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -458,8 +458,6 @@ impl Ui {
         }
         pass.set_bind_group(1, &self.glyphs_bind_group, &[]);
         pass.draw(0..everything_else, 0..1);
-        drop(pass);
-        queue.submit([encoder.finish()]);
     }
 }
 

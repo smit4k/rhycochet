@@ -135,12 +135,13 @@ impl Glow {
         self.options.size * SIZE_SCALE / PIXELS_PER_CELL
     }
 
-    /// What the trail is made of, from back to front.
-    pub fn dots(&self, time_ms: f64, copy: usize) -> Vec<Dot> {
+    /// Calls `add` with everything the trail is made of, from back to front.
+    /// There can be thousands in every frame, so they aren't collected.
+    pub fn dots(&self, time_ms: f64, copy: usize, mut add: impl FnMut(Dot)) {
         let hue_of_copy = self.hue_of(copy);
         let now = self.now(time_ms);
         if f64::from(now.trail) < SPACING {
-            return Vec::new();
+            return;
         }
         let oldest = now.distance - f64::from(now.trail);
         // Dots stay where they are, rather than following the cursor.
@@ -148,7 +149,7 @@ impl Glow {
         let last = (now.distance / SPACING).floor() as i64;
         let mut next = self.steps.partition_point(|s| s.distance <= oldest).max(1);
 
-        let mut places = Vec::new();
+        let mut places = Vec::with_capacity((last - first + 1).max(0) as usize);
         for i in first..=last {
             let distance = i as f64 * SPACING;
             while next < self.steps.len() - 1 && self.steps[next].distance < distance {
@@ -173,18 +174,18 @@ impl Glow {
             ));
         }
 
-        let layers = LAYERS.iter().flat_map(|layer| {
+        for layer in &LAYERS {
             let end = 1.0 - layer.length;
-            places.iter().map(move |&(position, hue, along)| Dot {
-                position,
-                radius: self.radius()
-                    * layer.size
-                    * END_SIZE.lerp(1.0, smoothstep(end, 1.0, along)),
-                colour: self.colour_of(hue + layer.hue),
-                opacity: smoothstep(end, 1.0 - layer.length * 2.0 / 3.0, along),
-            })
-        });
-        layers.collect()
+            let radius = self.radius() * layer.size;
+            for &(position, hue, along) in &places {
+                add(Dot {
+                    position,
+                    radius: radius * END_SIZE.lerp(1.0, smoothstep(end, 1.0, along)),
+                    colour: self.colour_of(hue + layer.hue),
+                    opacity: smoothstep(end, 1.0 - layer.length * 2.0 / 3.0, along),
+                });
+            }
+        }
     }
 
     /// In between the recorded steps.
@@ -229,15 +230,23 @@ impl Glow {
                 Cursor::Cycle => then_ms * RAINBOW_SPEED,
                 Cursor::Gradient => f64::from(GRADIENT * (1.0 - along)),
             };
-        hue.rem_euclid(360.0) as f32
+        // Like `rem_euclid`, which is slow enough to matter for this many dots.
+        let turns = (hue / 360.0) as i64 as f64;
+        let hue = (hue - turns * 360.0) as f32;
+        if hue < 0.0 { hue + 360.0 } else { hue }
     }
 }
 
 /// The brightest colour of a hue, which is in degrees.
 pub fn colour(hue: f32) -> Vec3 {
     let hue = hue / 60.0;
-    let channel =
-        |offset: f32| (((hue + offset).rem_euclid(6.0) - 3.0).abs() - 1.0).clamp(0.0, 1.0);
+    let channel = |offset: f32| {
+        // This is also instead of `rem_euclid`.
+        let hue = hue + offset;
+        let hue = hue - (hue / 6.0) as i32 as f32 * 6.0;
+        let hue = if hue < 0.0 { hue + 6.0 } else { hue };
+        ((hue - 3.0).abs() - 1.0).clamp(0.0, 1.0)
+    };
     Vec3::new(channel(0.0), channel(4.0), channel(2.0))
 }
 
@@ -304,10 +313,17 @@ mod tests {
         Glow::new(options, Paint::Shared(0), &Moving, 0.0, 10_000.0)
     }
 
+    fn dots(glow: &Glow, time_ms: f64, copy: usize) -> Vec<Dot> {
+        let mut dots = Vec::new();
+        glow.dots(time_ms, copy, |dot| dots.push(dot));
+        dots
+    }
+
     #[test]
     fn trail_follows_the_cursor_and_then_catches_up() {
         let glow = glow(Cursor::Solid);
-        let dots = glow.dots(4000.0, 0);
+        let dots_at = |time_ms| dots(&glow, time_ms, 0);
+        let dots = dots_at(4000.0);
         // It settles on how far the cursor moves in the time to catch up.
         let expected = 1.28 * CATCH_UP_MS * 2.0;
         assert!(
@@ -325,9 +341,9 @@ mod tests {
             assert!(first.opacity < 0.01 && last.opacity == 1.0);
             assert!(first.radius < last.radius);
         }
-        assert!(glow.dots(5500.0, 0).len() < dots.len() / 2);
-        assert!(glow.dots(9000.0, 0).is_empty());
-        assert!(glow.dots(-100.0, 0).is_empty() && glow.dots(1e6, 0).is_empty());
+        assert!(dots_at(5500.0).len() < dots.len() / 2);
+        assert!(dots_at(9000.0).is_empty());
+        assert!(dots_at(-100.0).is_empty() && dots_at(1e6).is_empty());
     }
 
     #[test]
@@ -336,10 +352,12 @@ mod tests {
         assert_eq!(colour(120.0), Vec3::Y);
         assert_eq!(colour(-120.0), Vec3::Z);
         assert_eq!(colour(60.0), Vec3::new(1.0, 1.0, 0.0));
+        for hue in [-1.0, 359.0, 719.0] {
+            assert!(colour(hue).abs_diff_eq(colour(359.0), 1e-4));
+        }
 
         let hues = |cursor| {
-            let mut colours: Vec<_> = glow(cursor)
-                .dots(4000.0, 0)
+            let mut colours: Vec<_> = dots(&glow(cursor), 4000.0, 0)
                 .iter()
                 .map(|d| d.colour)
                 .collect();
@@ -366,14 +384,14 @@ mod tests {
         assert!(first.colour(0.0, 1).abs_diff_eq(Vec3::Y, 1e-3));
         assert!(first.colour(0.0, 2).abs_diff_eq(Vec3::Z, 1e-3));
         assert!(second.colour(0.0, 0).abs_diff_eq(colour(-36.0), 1e-3));
-        let dot = |copy| first.dots(4000.0, copy).last().unwrap().colour;
+        let dot = |copy| dots(&first, 4000.0, copy).last().unwrap().colour;
         assert!(dot(1).abs_diff_eq(first.colour(4000.0, 1), 1e-2));
         assert_ne!(dot(0), dot(1));
 
         let fixed = Glow::new(options, Paint::Fixed(Vec3::Y), &Moving, 0.0, 5000.0);
         for (time_ms, copy) in [(0.0, 0), (4000.0, 1)] {
             assert_eq!(fixed.colour(time_ms, copy), Vec3::Y);
-            let dots = fixed.dots(time_ms, copy);
+            let dots = dots(&fixed, time_ms, copy);
             assert!(dots.iter().all(|dot| dot.colour == Vec3::Y));
         }
     }
@@ -382,7 +400,7 @@ mod tests {
     fn rainbow_stays_where_it_was_left() {
         let glow = glow(Cursor::Rainbow);
         let at = |time_ms: f64| {
-            let dots = glow.dots(time_ms, 0);
+            let dots = dots(&glow, time_ms, 0);
             let dot = dots.iter().find(|d| (d.position.x - 38.0).abs() < 0.004);
             dot.unwrap().colour
         };

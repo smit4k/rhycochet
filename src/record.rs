@@ -168,8 +168,10 @@ impl Recording {
                 }
             };
             let time_ms = f64::from(frame) * 1000.0 / f64::from(self.video.fps) - lead_in_ms();
-            renderer.draw(&gpu.device, &gpu.queue, &picture, stage, time_ms);
-            let ready = readback.start(gpu, &picture);
+            let (device, queue) = (&gpu.device, &gpu.queue);
+            let mut encoder = device.create_command_encoder(&Default::default());
+            renderer.draw(device, queue, &mut encoder, &picture, stage, time_ms);
+            let ready = readback.start(gpu, encoder, &picture);
             busy.push_back((readback, ready));
         }
         for (readback, ready) in busy {
@@ -274,8 +276,13 @@ impl Readback {
         }
     }
 
-    fn start(&self, gpu: &Gpu, picture: &wgpu::Texture) -> Ready {
-        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    /// Submits `encoder`, and then copies what it drew.
+    fn start(
+        &self,
+        gpu: &Gpu,
+        mut encoder: wgpu::CommandEncoder,
+        picture: &wgpu::Texture,
+    ) -> Ready {
         encoder.copy_texture_to_buffer(
             picture.as_image_copy(),
             wgpu::TexelCopyBufferInfo {

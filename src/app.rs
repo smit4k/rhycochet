@@ -563,8 +563,7 @@ impl Running {
             }
             (_, Key::Named(NamedKey::Escape)) if self.playing.is_some() => self.stop(event_loop),
             (Some(launcher), _) if self.playing.is_none() => {
-                let ctrl = self.modifiers.control_key() && !self.modifiers.alt_key();
-                launcher.key(key, event.text.as_deref(), ctrl);
+                launcher.key(key, event.text.as_deref(), self.modifiers);
             }
             _ => {}
         }

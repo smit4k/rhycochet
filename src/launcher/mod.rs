@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail, ensure};
 use glam::Vec2;
 use winit::event_loop::EventLoopProxy;
-use winit::keyboard::{Key, NamedKey};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::Window;
 
 use crate::app::Display;
@@ -39,7 +39,7 @@ use crate::ui::{Rect, Ui};
 use options::Tip;
 use panel::Tab;
 use saved::Saved;
-use text_box::TextBox;
+use text_box::{Move, TextBox};
 pub use view::title;
 use widgets::{Grab, Handle, Scroll};
 
@@ -1052,14 +1052,26 @@ impl Launcher {
         }
     }
 
-    /// `ctrl` is whether that is held, without Alt as together they are used to
-    /// type some letters.
-    pub fn key(&mut self, key: &Key, text: Option<&str>, ctrl: bool) {
+    pub fn key(&mut self, key: &Key, text: Option<&str>, modifiers: ModifiersState) {
         if self.tab.is_some() {
             if *key == Key::Named(NamedKey::Escape) {
                 self.tab = None;
             }
             return;
+        }
+        // Together with Alt it is used to type some letters.
+        let ctrl = modifiers.control_key() && !modifiers.alt_key();
+        let movement = match key {
+            Key::Named(NamedKey::ArrowLeft) if ctrl => Some(Move::WordLeft),
+            Key::Named(NamedKey::ArrowLeft) => Some(Move::Left),
+            Key::Named(NamedKey::ArrowRight) if ctrl => Some(Move::WordRight),
+            Key::Named(NamedKey::ArrowRight) => Some(Move::Right),
+            Key::Named(NamedKey::Home) => Some(Move::Start),
+            Key::Named(NamedKey::End) => Some(Move::End),
+            _ => None,
+        };
+        if let Some(to) = movement {
+            return self.query.go(to, modifiers.shift_key());
         }
         match key {
             Key::Character(letter) if ctrl => {
@@ -1076,7 +1088,13 @@ impl Launcher {
                 self.search();
             }
             Key::Named(NamedKey::Backspace) => {
-                self.query.delete();
+                self.query
+                    .delete(if ctrl { Move::WordLeft } else { Move::Left });
+                self.search();
+            }
+            Key::Named(NamedKey::Delete) => {
+                self.query
+                    .delete(if ctrl { Move::WordRight } else { Move::Right });
                 self.search();
             }
             _ => {

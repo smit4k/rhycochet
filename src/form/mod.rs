@@ -20,6 +20,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Padding, Paragraph, Wrap};
 use ratatui::{DefaultTerminal, Frame};
 
+use crate::discord::{Discord, Status};
 use crate::game::Game;
 use crate::gpu::Gpu;
 use crate::launcher::saved::Saved;
@@ -65,6 +66,10 @@ struct Form {
     /// Where the game is, if it had to be asked for.
     game: Option<PathBuf>,
     videos_folder: PathBuf,
+    /// `None` if it is turned off, or the window for watching has its own.
+    discord: Option<Discord>,
+    /// Whether it is turned on in the launcher.
+    shows_discord: bool,
     /// The last command that was used.
     command: Option<String>,
     /// The videos that were made.
@@ -103,6 +108,8 @@ impl Form {
             doing: None,
             note: None,
             game: saved.game.filter(|path| path.is_file()),
+            discord: None,
+            shows_discord: saved.settings.discord,
             command: None,
             videos: Vec::new(),
         }
@@ -111,6 +118,7 @@ impl Form {
     fn run(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
         loop {
             self.update();
+            self.update_discord();
             terminal.draw(|frame| self.draw(frame))?;
             let mut wait = UPDATE_EVERY;
             // Pasted text is a lot of keys, which don't each have to be shown.
@@ -157,12 +165,33 @@ impl Form {
 
     /// Saves what was chosen, for the next time and for the launcher. It could
     /// have changed something else in the meantime, so that is read again.
-    fn save(&self) {
+    fn save(&mut self) {
         if let Some(entry) = &self.entry {
             let mut saved = Saved::load();
             self.values.save_to(&mut saved);
             saved.selected = Some(entry.path.clone());
             saved.save();
+            self.shows_discord = saved.settings.discord;
+        }
+    }
+
+    /// What to show on Discord, if anything.
+    fn status(&self) -> Option<Status> {
+        if !self.shows_discord {
+            return None;
+        }
+        match &self.doing {
+            Some(Doing::Watching(_)) => None,
+            Some(Doing::Recording(job)) => Some(job.status()),
+            Some(Doing::Preparing(_)) | None => Some(Status::ChoosingMap),
+        }
+    }
+
+    fn update_discord(&mut self) {
+        match (self.status(), &mut self.discord) {
+            (None, discord) => *discord = None,
+            (Some(status), Some(discord)) => discord.show(status),
+            (Some(status), discord) => *discord = Some(Discord::new(status)),
         }
     }
 

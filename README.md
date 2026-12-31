@@ -27,7 +27,7 @@ Maps you have downloaded in Rhythia are listed automatically. You can also drop 
 
 To use someone's skin, drop in its `.rhs` file, or a `.json` settings file.
 
-If Discord is open then your profile shows what you are watching, which can be turned off in the settings.
+If Discord is open then your profile shows what you are watching or recording, which can be turned off in the settings.
 
 It works from a terminal too. Run `rhycochet` on its own to choose a map and how to play it, then watch it or save it as a video:
 

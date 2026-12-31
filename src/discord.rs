@@ -1,4 +1,4 @@
-//! Shows what is being watched on the player's Discord profile.
+//! Shows what is being watched or recorded on the player's Discord profile.
 //!
 //! Discord listens on a pipe on the same computer. Each message is what kind it
 //! is and its length, both as 32 bits, and then JSON:
@@ -7,9 +7,10 @@
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail, ensure};
+use ratatui::crossterm::terminal;
 use serde_json::{Value, json};
 
 use crate::dance::Style;
@@ -18,6 +19,10 @@ use crate::settings::name;
 const APP_ID: &str = "1588022273200357552";
 /// How often to look for Discord, or check that it is still there.
 const CHECK: Duration = Duration::from_secs(15);
+/// Discord ignores a status if there were too many before it, so when a recording
+/// should end is only shown again if this much later it is this far off.
+const CORRECT_AFTER: Duration = Duration::from_secs(15);
+const CORRECT_BY: Duration = Duration::from_secs(5);
 /// The most that Discord accepts, in UTF-16.
 const MAX_TEXT: usize = 128;
 
@@ -37,6 +42,34 @@ pub enum Status {
         what: Watching,
         ends: SystemTime,
     },
+    Recording {
+        title: String,
+        /// `None` until there is enough to tell.
+        ends: Option<SystemTime>,
+    },
+}
+
+impl Status {
+    /// Whether to show this instead of another that has been there for a while.
+    fn replaces(&self, other: &Self, shown_for: Duration) -> bool {
+        match (self, other) {
+            (
+                Self::Recording {
+                    title,
+                    ends: Some(ends),
+                },
+                Self::Recording {
+                    title: other_title,
+                    ends: Some(other_ends),
+                },
+            ) if title == other_title => {
+                let later = ends.duration_since(*other_ends);
+                let difference = later.unwrap_or_else(|earlier| earlier.duration());
+                shown_for >= CORRECT_AFTER && difference >= CORRECT_BY
+            }
+            _ => self != other,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -54,6 +87,7 @@ pub struct Discord {
     sender: Sender<Status>,
     /// The last thing it was told to show.
     status: Status,
+    since: Instant,
 }
 
 impl Discord {
@@ -62,13 +96,18 @@ impl Discord {
         let first = status.clone();
         // Discord can take a while to answer, which nothing should wait for.
         std::thread::spawn(move || run(first, &receiver));
-        Self { sender, status }
+        Self {
+            sender,
+            status,
+            since: Instant::now(),
+        }
     }
 
-    /// Does nothing if it is already showing that.
+    /// Does nothing if it is already showing that, or close enough.
     pub fn show(&mut self, status: Status) {
-        if self.status != status {
+        if status.replaces(&self.status, self.since.elapsed()) {
             self.status = status.clone();
+            self.since = Instant::now();
             let _ = self.sender.send(status);
         }
     }
@@ -128,8 +167,9 @@ impl<T: Read + Write> Connection<T> {
         });
         self.send(FRAME, &message)?;
         let answer = self.answer(FRAME)?;
-        if answer["evt"] == "ERROR" {
-            // Trying again wouldn't help.
+        // Trying again wouldn't help, and this would end up in the middle of the
+        // form if that is open.
+        if answer["evt"] == "ERROR" && !terminal::is_raw_mode_enabled().unwrap_or(false) {
             eprintln!(
                 "Discord didn't accept the status: {}",
                 answer["data"]["message"]
@@ -183,9 +223,23 @@ fn activity(status: &Status) -> Value {
             "assets": { "large_image": LARGE_IMAGE, "large_text": "rhycochet" },
         })
     };
+    // With only an end, Discord shows how long is left.
+    let timestamps = |ends: &SystemTime| {
+        let ends = ends.duration_since(SystemTime::UNIX_EPOCH);
+        json!({ "end": ends.unwrap_or_default().as_millis() as u64 })
+    };
     let (title, what, ends) = match status {
         Status::ChoosingMap => return in_launcher("Choosing a map"),
         Status::ChangingSettings => return in_launcher("Changing settings"),
+        Status::Recording { title, ends } => {
+            let mut activity = in_launcher("");
+            activity["details"] = json!(text(title));
+            activity["state"] = json!("Recording a video");
+            if let Some(ends) = ends {
+                activity["timestamps"] = timestamps(ends);
+            }
+            return activity;
+        }
         Status::Watching { title, what, ends } => (title, what, ends),
     };
     let (state, image, hover) = match what {
@@ -199,12 +253,10 @@ fn activity(status: &Status) -> Value {
             ("Watching knockout", "knockout", hover)
         }
     };
-    let ends = ends.duration_since(SystemTime::UNIX_EPOCH);
     json!({
         "details": text(title),
         "state": state,
-        // With only an end, Discord shows how long is left.
-        "timestamps": { "end": ends.unwrap_or_default().as_millis() as u64 },
+        "timestamps": timestamps(ends),
         "assets": {
             "large_image": LARGE_IMAGE,
             "large_text": "rhycochet",
@@ -274,6 +326,37 @@ mod tests {
         assert_eq!(settings["details"], "Changing settings");
         assert!(launcher["timestamps"].is_null());
         assert!(launcher["assets"]["small_image"].is_null());
+    }
+
+    fn recording(title: &str, ends: Option<u64>) -> Status {
+        Status::Recording {
+            title: title.to_owned(),
+            ends: ends.map(|s| SystemTime::UNIX_EPOCH + Duration::from_secs(s)),
+        }
+    }
+
+    #[test]
+    fn says_what_is_being_recorded() {
+        let activity = |ends| activity(&recording("Artist - Song", ends));
+        assert_eq!(activity(None)["details"], "Artist - Song");
+        assert_eq!(activity(None)["state"], "Recording a video");
+        assert!(activity(None)["timestamps"].is_null());
+        assert_eq!(activity(Some(2))["timestamps"], json!({ "end": 2000 }));
+    }
+
+    #[test]
+    fn small_changes_to_the_time_left_are_not_shown() {
+        let (soon, late) = (Duration::from_secs(1), Duration::from_secs(20));
+        let old = recording("a", Some(100));
+        assert!(!recording("a", Some(103)).replaces(&old, late));
+        assert!(!recording("a", Some(900)).replaces(&old, soon));
+        assert!(recording("a", Some(900)).replaces(&old, late));
+        assert!(recording("a", Some(50)).replaces(&old, late));
+        // Anything else is shown at once.
+        assert!(recording("b", Some(100)).replaces(&old, soon));
+        assert!(old.replaces(&recording("a", None), soon));
+        assert!(Status::ChoosingMap.replaces(&old, soon));
+        assert!(!Status::ChoosingMap.replaces(&Status::ChoosingMap, late));
     }
 
     #[test]

@@ -9,12 +9,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
 
 use crate::audio::{LEAD_IN, Song};
 use crate::changes::format_length;
+use crate::discord::Status;
 use crate::game::Game;
 use crate::gpu::Gpu;
 use crate::launcher::SavedRecording;
@@ -262,6 +263,18 @@ impl Job {
         let part = self.part();
         (elapsed > Duration::from_secs(1) && part > 0.0)
             .then(|| elapsed.mul_f32((1.0 - part) / part))
+    }
+
+    /// What to show on Discord.
+    pub(crate) fn status(&self) -> Status {
+        // It starts slowly, which makes for a bad guess that would stay there for
+        // a while. Finishing the file also takes an unknown amount of time.
+        let can_tell = self.started.elapsed() > Duration::from_secs(5) && self.part() < 1.0;
+        let left = self.time_left().filter(|_| can_tell);
+        Status::Recording {
+            title: self.title.clone(),
+            ends: left.map(|left| SystemTime::now() + left),
+        }
     }
 
     /// How it is going, as a line of text that is up to `width` wide.

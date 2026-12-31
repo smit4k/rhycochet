@@ -1113,9 +1113,11 @@ impl Launcher {
 
     /// What to show on Discord.
     pub fn status(&self) -> Status {
-        match self.tab {
-            Some(_) => Status::ChangingSettings,
-            None => Status::ChoosingMap,
+        let recording = self.recording.as_ref().filter(|job| !job.is_cancelled());
+        match (recording, self.tab) {
+            (Some(job), _) => job.status(),
+            (None, Some(_)) => Status::ChangingSettings,
+            (None, None) => Status::ChoosingMap,
         }
     }
 

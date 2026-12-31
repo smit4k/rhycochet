@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use super::{Look, Mode};
 use crate::changes::{Changes, Mod, SPEEDS};
 use crate::dance::{MAX_CURSORS, Options};
+use crate::knockout::Rule;
 use crate::library::Entry;
 use crate::record;
 use crate::settings::{Settings, name, named};
@@ -35,6 +36,8 @@ pub struct Saved {
     pub maps_folder: Option<PathBuf>,
     /// What the button that stands out does.
     pub mode: Mode,
+    /// For knockouts.
+    pub rule: Rule,
     /// Where to save videos, if it isn't the usual place.
     pub videos_folder: Option<PathBuf>,
     /// Where ffmpeg is, if it had to be asked for.
@@ -111,6 +114,7 @@ impl Saved {
             settings: Settings::from_json(&json["settings"]),
             maps_folder: path(&json["maps_folder"]),
             mode: named(&json["mode"]),
+            rule: named(&json["knockout"]),
             videos_folder: path(&json["videos_folder"]),
             ffmpeg: path(&json["ffmpeg"]),
             game: path(&json["game"]),
@@ -160,6 +164,7 @@ impl Saved {
             "settings": self.settings.to_json(),
             "maps_folder": self.maps_folder.as_deref().map(text),
             "mode": name(self.mode),
+            "knockout": name(self.rule),
             "videos_folder": self.videos_folder.as_deref().map(text),
             "ffmpeg": self.ffmpeg.as_deref().map(text),
             "game": self.game.as_deref().map(text),
@@ -259,6 +264,7 @@ mod tests {
                 settings: Settings::from_json(&json!({"volume": 0.5, "samples": 2})),
                 maps_folder: Some("maps".into()),
                 mode: Mode::Record,
+                rule: Rule::Never,
                 videos_folder: Some("videos".into()),
                 ffmpeg: Some("ffmpeg.exe".into()),
                 game: Some("rhythia.exe".into()),

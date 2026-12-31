@@ -163,6 +163,18 @@ pub fn switch(ui: &mut Ui, x: f32, y: f32, on: f32) {
     ui.fill(thumb, 3.0, MUTED.lerp(BACKGROUND, on));
 }
 
+/// A small square with a tick in it, or empty if it isn't on.
+pub fn tick_box(ui: &mut Ui, centre: Vec2, on: bool, bright: bool) {
+    let area = Rect::new(centre.x - 7.0, centre.y - 7.0, 14.0, 14.0);
+    ui.fill(area, 4.0, if on { TEXT } else { TRACK });
+    let border = if on || bright { TEXT } else { MUTED };
+    ui.outline(area, 4.0, border);
+    if on {
+        let style = Style::new(10.0, Weight::SemiBold, BACKGROUND);
+        ui.text("✓", centre.x, centre.y, Align::Centre, 14.0, style);
+    }
+}
+
 /// A few choices next to each other, which end at `right`. Returns one that is
 /// clicked, unless it is chosen already.
 pub fn segments(

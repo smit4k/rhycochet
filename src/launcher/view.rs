@@ -9,11 +9,12 @@ use super::panel::{Switches, Tab};
 use super::saved::{LENGTHS, SIZES, Saved};
 use super::widgets::{
     SMALL, STEPPER_WIDTH, SWITCH_WIDTH, range_slider, slider, stepper, switch, text_button,
-    value_at,
+    tick_box, value_at,
 };
 use super::{Action, Launcher, Look, Menu, Mode, Pick, Watching};
 use crate::changes::{Changes, Mod, Mods, SPEEDS};
 use crate::dance::{self, Cursor, MAX_CURSORS, Options};
+use crate::knockout::Rule;
 use crate::library::Entry;
 use crate::settings::name;
 use crate::ui::theme::{
@@ -126,7 +127,7 @@ impl Launcher {
             ui.fill(window, 0.0, BACKGROUND.with_w(0.85));
             ui.outline(window.shrink(12.0), 8.0, MUTED);
             let style = Style::new(15.0, Weight::SemiBold, TEXT);
-            let text = "Drop a map, replay or Rhythia settings";
+            let text = "Drop a map, replays or Rhythia settings";
             ui.text(
                 text,
                 size.x / 2.0,
@@ -416,22 +417,24 @@ impl Launcher {
 
         let mut action = None;
         let options = self.saved.dance;
-        let is_replay = self.replay().is_some();
-        let style_name = if is_replay {
-            "Replay".to_owned()
-        } else {
-            title(options.style)
+        let is_replay = self.is_replay();
+        let is_knockout = self.replays().len() > 1;
+        let style_name = match (is_knockout, is_replay) {
+            (true, _) => "Knockout".to_owned(),
+            (_, true) => "Replay".to_owned(),
+            _ => title(options.style),
+        };
+        // Everyone in a knockout has their own colour.
+        let cursor = match options.cursor {
+            Cursor::Rhythia => Cursor::Rhythia,
+            _ if is_knockout => Cursor::Solid,
+            cursor => cursor,
         };
         let y = area.min.y + CONTROL_ROWS[0];
         let mut x = area.min.x + PADDING;
         for (menu, label, chosen, all) in [
             (Menu::Style, "Dance", style_name, titles::<dance::Style>()),
-            (
-                Menu::Cursor,
-                "Cursor",
-                title(options.cursor),
-                titles::<Cursor>(),
-            ),
+            (Menu::Cursor, "Cursor", title(cursor), titles::<Cursor>()),
         ] {
             x = self.view_dropdown(ui, menu, Vec2::new(x, y), label, &chosen, &all) + 8.0;
         }
@@ -538,7 +541,7 @@ impl Launcher {
         let mut action = None;
         let changes = self.changes();
         // These are part of the replay.
-        let is_replay = self.replay().is_some();
+        let is_replay = self.is_replay();
         let y = area.min.y + CONTROL_ROWS[1];
         let mut x = area.min.x + PADDING;
 
@@ -624,7 +627,7 @@ impl Launcher {
             Menu::Style => {
                 let mut choices = choices(options.style, Action::Dance);
                 for choice in &mut choices {
-                    choice.chosen &= self.replay().is_none();
+                    choice.chosen &= !self.is_replay();
                 }
                 choices
             }
@@ -653,6 +656,7 @@ impl Launcher {
         ui.fill(area, 8.0, PANEL);
         ui.outline(area, 8.0, SEGMENT);
         let mut action = None;
+        let mut stays_open = matches!(menu, Menu::Mods);
         if hidden > 0 {
             let track = height - 8.0;
             let length = track * rows as f32 / choices.len() as f32;
@@ -675,17 +679,37 @@ impl Launcher {
             };
             ui.text(&choice.title, left, y, Align::Left, title_width, style);
             let style = Style::new(11.0, Weight::Regular, MUTED);
-            let width = row.max.x - left - title_width - 8.0;
+            let tick_width = if choice.tick.is_some() { 30.0 } else { 0.0 };
+            let width = row.max.x - left - title_width - 8.0 - tick_width;
             let left = left + title_width;
             ui.text(&choice.help, left, y, Align::Left, width, style);
-            if response.clicked {
-                action = Some(choice.action);
+            if response.clicked && matches!(choice.action, Action::SetRule(_)) {
+                stays_open = true;
             }
+            let mut clicked = response.clicked.then_some(choice.action);
+            if let Some((is_on, toggle)) = choice.tick {
+                let area = Rect {
+                    min: Vec2::new(row.max.x - 34.0, row.min.y),
+                    ..row
+                };
+                let response = ui.button(area, area);
+                tick_box(
+                    ui,
+                    area.centre(),
+                    is_on,
+                    response.hovered || response.pressed,
+                );
+                if response.clicked {
+                    clicked = Some(toggle);
+                    stays_open = true;
+                }
+            }
+            action = clicked.or(action);
         }
-        // More than one mod can be chosen, so that menu stays open.
+        // More than one mod or player can be chosen, so then it stays open.
         let inside = |ends: [Vec2; 2]| ends.into_iter().any(|end| area.contains(end));
         if let Some(ends) = ui.mouse.click
-            && !(menu == Menu::Mods && inside(ends))
+            && !(stays_open && inside(ends))
         {
             self.menu = None;
         }
@@ -697,13 +721,30 @@ impl Launcher {
         let Some(selected) = &self.selected else {
             return Vec::new();
         };
-        let watched = selected.replay.as_ref().map(|(id, _)| *id);
+        let is_watched = |id| selected.watched.iter().any(|(other, _)| *other == id);
         let none = Choice {
             title: "None".to_owned(),
             help: "Dance instead".to_owned(),
-            chosen: watched.is_none(),
+            chosen: selected.watched.is_empty(),
             action: Action::Dance(self.saved.dance.style),
+            tick: None,
         };
+        // How a knockout works can only be chosen if there is one.
+        let rule = (selected.watched.len() > 1).then(|| {
+            let is_on = self.saved.rule == Rule::Miss;
+            let other = if is_on { Rule::Never } else { Rule::Miss };
+            Choice {
+                title: "Knockout".to_owned(),
+                help: if is_on {
+                    "One miss and you're out".to_owned()
+                } else {
+                    "Everyone stays in until they fail".to_owned()
+                },
+                chosen: false,
+                action: Action::SetRule(other),
+                tick: Some((is_on, Action::SetRule(other))),
+            }
+        });
         let details = |misses: u32, speed: f32, mods: Mods, passed: bool| {
             let mut details = vec![format!("{misses} missed")];
             if speed != 1.0 {
@@ -715,28 +756,33 @@ impl Launcher {
             }
             details
         };
-        let opened = selected.opened_replay.as_ref().map(|replay| {
+        let opened = selected.opened.iter().enumerate().map(|(i, replay)| {
+            let id = Watching::Opened(i);
             let passed = replay.failed_ms.is_none();
             let mut details = details(replay.misses, replay.speed, replay.mods, passed);
             details.push(replay.player.clone());
             Choice {
                 title: format!("{:.2}%", replay.accuracy),
                 help: details.join("   "),
-                chosen: watched == Some(Watching::Opened),
-                action: Action::Watch(Watching::Opened),
+                chosen: is_watched(id),
+                action: Action::Watch(id),
+                tick: Some((is_watched(id), Action::ToggleReplay(id))),
             }
         });
         let scores = selected.scores.iter().map(|score| {
+            let id = Watching::Score(score.id);
             let mut details = details(score.misses, score.speed, score.mods, score.passed);
             details.push(score.played_at.clone());
             Choice {
                 title: format!("{:.2}%", score.accuracy),
                 help: details.join("   "),
-                chosen: watched == Some(Watching::Score(score.id)),
-                action: Action::Watch(Watching::Score(score.id)),
+                chosen: is_watched(id),
+                action: Action::Watch(id),
+                tick: Some((is_watched(id), Action::ToggleReplay(id))),
             }
         });
-        std::iter::once(none).chain(opened).chain(scores).collect()
+        let first = std::iter::once(none).chain(rule);
+        first.chain(opened).chain(scores).collect()
     }
 
     fn view_controls(&mut self, ui: &mut Ui, area: Rect, seconds: f32) -> Option<Action> {
@@ -815,14 +861,17 @@ impl Launcher {
 
         x = left + SWITCH_WIDTH + 20.0;
         let selected = self.selected.as_ref();
-        let has_replays = selected.is_some_and(|selected| {
-            !selected.scores.is_empty() || selected.opened_replay.is_some()
-        });
+        let has_replays = selected
+            .is_some_and(|selected| !selected.scores.is_empty() || !selected.opened.is_empty());
         if has_replays {
             let watched = selected.and_then(|selected| {
-                let (watching, replay) = selected.replay.as_ref()?;
+                let (watching, replay) = match &selected.watched[..] {
+                    [] => return None,
+                    [only] => only,
+                    several => return Some(format!("{} players", several.len())),
+                };
                 let details = match watching {
-                    Watching::Opened => &replay.player,
+                    Watching::Opened(_) => &replay.player,
                     Watching::Score(id) => {
                         let score = selected.scores.iter().find(|score| score.id == *id)?;
                         score.played_at.split(' ').next()?
@@ -896,6 +945,9 @@ struct Choice {
     help: String,
     chosen: bool,
     action: Action,
+    /// A box on the right that can be ticked instead of choosing this, and
+    /// whether it is.
+    tick: Option<(bool, Action)>,
 }
 
 impl Choice {
@@ -907,6 +959,7 @@ impl Choice {
             help: help.unwrap_or_default(),
             chosen,
             action,
+            tick: None,
         }
     }
 }

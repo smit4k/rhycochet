@@ -11,6 +11,7 @@ use rhycochet::changes::{Changes, Mod, SPEEDS};
 use rhycochet::dance::{Cursor, MAX_CURSORS, Options, Style};
 use rhycochet::game::{Game, Profile};
 use rhycochet::gpu::Gpu;
+use rhycochet::knockout::{MAX_PLAYERS, Rule};
 use rhycochet::map::Map;
 use rhycochet::record::{self, Recording};
 use rhycochet::render::{Performance, Scene, Stage};
@@ -75,41 +76,76 @@ enum Command {
 #[derive(Args)]
 struct What {
     /// Not needed for a replay if the map is in Rhythia's library
-    #[arg(required_unless_present = "replay")]
+    #[arg(required_unless_present = "replays")]
     map: Option<PathBuf>,
     /// Watch a replay file instead of a dance, or one of your scores by its
-    /// number in `rhycochet replays`
+    /// number in `rhycochet replays`. With more than one of these, or a folder
+    /// of them, it is a knockout
     #[arg(
-        long,
+        long = "replay",
         value_name = "FILE OR NUMBER",
         conflicts_with_all = ["speed", "pitch", "mods", "dance", "tag"],
     )]
-    replay: Option<PathBuf>,
+    replays: Vec<PathBuf>,
+    /// When players in a knockout are out, other than when they fail
+    #[arg(long, value_enum, default_value_t, requires = "replays")]
+    out_after: Rule,
 }
 
 impl What {
-    fn load(self, changes: Changes, options: Options) -> Result<(Map, Performance)> {
-        let mut performance = Performance {
-            options,
-            changes,
-            replay: None,
-        };
-        let replay = self.replay.map(|replay| {
+    fn load(self, part: Changes, options: Options) -> Result<(Map, Performance)> {
+        let mut replays = Vec::new();
+        for replay in &self.replays {
             let number = replay.to_str().and_then(|number| number.parse().ok());
-            number.map_or_else(|| Replay::read(&replay), Replay::load)
-        });
-        let replay = replay.transpose()?;
-        let path = match (self.map, &replay) {
+            if let Some(number) = number {
+                replays.push(Replay::load(number)?);
+            } else if replay.is_dir() {
+                let files = replays_in(replay)?;
+                ensure!(
+                    !files.is_empty(),
+                    "there are no replays in {}",
+                    replay.display()
+                );
+                for file in files {
+                    replays.push(Replay::read(&file)?);
+                }
+            } else {
+                replays.push(Replay::read(replay)?);
+            }
+        }
+        let (replays, others) = Replay::on_one_map(replays);
+        if others > 0 {
+            eprintln!("Left out replays on other maps than the first ({others})");
+        }
+        ensure!(
+            replays.len() <= MAX_PLAYERS,
+            "a knockout can have up to {MAX_PLAYERS} players, not {}",
+            replays.len()
+        );
+        let path = match (self.map, replays.first()) {
             (Some(map), _) => map,
             (None, Some(replay)) => replay.map()?,
             (None, None) => bail!("a map is needed"),
         };
-        if let Some(replay) = replay {
-            performance.changes = replay.changes(changes);
-            performance.replay = Some(Arc::new(replay));
-        }
+        let replays: Vec<_> = replays.into_iter().map(Arc::new).collect();
+        let performance = Performance {
+            options,
+            changes: Replay::shared_changes(&replays, part),
+            replays,
+            rule: self.out_after,
+        };
         Ok((Map::load(&path)?, performance))
     }
+}
+
+/// Sorted by name.
+fn replays_in(folder: &Path) -> Result<Vec<PathBuf>> {
+    let entries = std::fs::read_dir(folder)
+        .with_context(|| format!("could not read {}", folder.display()))?;
+    let paths = entries.filter_map(|entry| Some(entry.ok()?.path()));
+    let mut files: Vec<_> = paths.filter(|path| replay::is_replay(path)).collect();
+    files.sort();
+    Ok(files)
 }
 
 /// How a map is played other than how it was made.

@@ -7,7 +7,7 @@
 - [x] Mods
 - [x] Mirror and tag cursors
 - [x] Watch a replay
-- [ ] Watch knockout
+- [x] Watch knockout
 - [x] Audio settings: volume and offset
 - [x] Graphics settings: resolution, fullscreen, vertical sync, FPS limit, MSAA, FPS counter
 - [x] Folder settings: Rhythia and maps

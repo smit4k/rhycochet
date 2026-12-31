@@ -8,12 +8,14 @@ use std::sync::Arc;
 use bytemuck::{Pod, Zeroable};
 use glam::{Vec2, Vec3, Vec4};
 
-use super::glow::Glow;
+use super::glow::{Glow, Paint};
+use super::players::{self, add_list, add_out, cursor_scale, presence};
 use super::text::{Alignment, Typesetter};
 use crate::changes::{Changes, Mod};
 use crate::dance::{self, Mover, START_MS};
 use crate::game::{Profile, Rays, Trail};
 use crate::judge::{Grade, Results, Tally};
+use crate::knockout::{Player, Rule, knock_out};
 use crate::map::Note;
 use crate::replay::Replay;
 
@@ -54,10 +56,12 @@ const TEXT_SUPERSAMPLING: f32 = 2.0;
 #[derive(Clone, Default)]
 pub struct Performance {
     pub options: dance::Options,
-    /// If there is a replay then all but which part to show has to be from it.
+    /// If there are replays then all but which part to show has to be from
+    /// [`Replay::shared_changes`].
     pub changes: Changes,
-    /// To follow instead of dancing.
-    pub replay: Option<Arc<Replay>>,
+    /// To follow instead of dancing. More than one is a knockout.
+    pub replays: Vec<Arc<Replay>>,
+    pub rule: Rule,
 }
 
 /// Everything about a map and the player's settings that affects how it looks.
@@ -72,13 +76,14 @@ pub struct Stage {
     /// Before any changes.
     song_length_ms: f64,
     profile: Profile,
-    /// Those that share the notes.
+    /// Those that share the notes, or one for each replay.
     cursors: Vec<Dancer>,
     performance: Performance,
-    /// How many of the notes were reached in the replay.
-    judged: usize,
+    /// In a knockout this is for any of the players.
     results: Results,
-    unmatched_hits: usize,
+    /// Each has a cursor. There are none unless it is a knockout.
+    players: Vec<Player>,
+    mismatch: Option<String>,
     /// Whether to show what is around the playfield.
     pub show_hud: bool,
     length_ms: f64,
@@ -133,6 +138,8 @@ pub struct Frame {
     /// Cursors that glow and so get brighter where they overlap each other, on
     /// top of everything else. Each is drawn by itself first.
     pub glowing: Vec<Vec<Draw>>,
+    /// On top of even those.
+    pub over: Vec<Draw>,
 }
 
 /// The size of what is being drawn to.
@@ -144,14 +151,14 @@ pub struct View {
 
 /// A flat surface in the world.
 #[derive(Clone, Copy)]
-struct Plane {
+pub(super) struct Plane {
     origin: Vec3,
     right: Vec3,
     up: Vec3,
 }
 
 impl Plane {
-    fn point(&self, position: Vec2) -> Vec3 {
+    pub(super) fn point(&self, position: Vec2) -> Vec3 {
         self.origin + self.right * position.x + self.up * position.y
     }
 
@@ -172,10 +179,42 @@ impl Plane {
     }
 }
 
-/// How lines of text are drawn, other than what they say.
-struct Style {
-    size: Vec2,
-    colour: Vec4,
+/// Puts text on planes that are as far away as the playfield. Sizes are the
+/// width and height of an em.
+pub(super) struct Writer<'a> {
+    typesetter: &'a mut Typesetter,
+    pixels_per_unit: f32,
+}
+
+impl Writer<'_> {
+    /// `align` is which part of the text is at `position`: 0 for the left, 0.5
+    /// for the middle or 1 for the right.
+    #[expect(clippy::too_many_arguments)]
+    pub(super) fn text(
+        &mut self,
+        frame: &mut Frame,
+        plane: &Plane,
+        text: &str,
+        position: Vec2,
+        align: f32,
+        size: Vec2,
+        colour: Vec4,
+    ) {
+        let pixels = size.max_element() * self.pixels_per_unit * TEXT_SUPERSAMPLING;
+        let pixels = pixels.round().clamp(1.0, 512.0) as u32;
+        let (glyphs, width) = self.typesetter.lay_out(text, 0, pixels, Alignment::Free);
+        let start = position - Vec2::X * width * align * size;
+        for glyph in glyphs {
+            let min = start + glyph.position * size;
+            let max = min + glyph.size * size;
+            frame.quad(Image::Glyphs, plane, min, max, glyph.uv, colour);
+        }
+    }
+
+    /// In ems.
+    pub(super) fn width(&mut self, text: &str) -> f32 {
+        self.typesetter.width(text, 0)
+    }
 }
 
 impl Frame {
@@ -204,7 +243,13 @@ impl Frame {
         );
     }
 
-    fn polygon(&mut self, image: Image, corners: [(Vec3, Vec2); 4], colour: Vec4, rounding: Vec3) {
+    pub(super) fn polygon(
+        &mut self,
+        image: Image,
+        corners: [(Vec3, Vec2); 4],
+        colour: Vec4,
+        rounding: Vec3,
+    ) {
         if colour.w <= 0.0 {
             return;
         }
@@ -227,7 +272,14 @@ impl Frame {
     }
 
     /// Draws a whole image, centred on a point.
-    fn image(&mut self, image: Image, plane: &Plane, centre: Vec2, size: Vec2, colour: Vec4) {
+    pub(super) fn image(
+        &mut self,
+        image: Image,
+        plane: &Plane,
+        centre: Vec2,
+        size: Vec2,
+        colour: Vec4,
+    ) {
         let (min, max) = (centre - size / 2.0, centre + size / 2.0);
         self.quad(image, plane, min, max, [Vec2::ZERO, Vec2::ONE], colour);
     }
@@ -273,6 +325,40 @@ const HEALTH_BAR: BarShape = BarShape {
     radius: 0.013,
 };
 
+/// Works out how everyone in the replays does, and says if any of them don't
+/// seem to be for this version of the map, which is when some of their hits
+/// aren't on any note.
+fn watch(performance: &Performance, notes: &[Note]) -> (Vec<Player>, Option<String>) {
+    let changes = &performance.changes;
+    let replays = &performance.replays;
+    let mut unmatched = Vec::new();
+    let players = replays.iter().map(|replay| {
+        let name = replay.player.clone();
+        let (results, hits) = replay.results(notes, changes);
+        if hits > 0 && !unmatched.contains(&name) {
+            unmatched.push(name.clone());
+        }
+        // The miss that makes them fail can be just after their last frame.
+        let end_ms = changes.played_ms(replay.end_ms().into());
+        let end_ms = results.end_ms().map_or(end_ms, |ms| ms.max(end_ms));
+        Player {
+            name,
+            mods: replay.mods,
+            speed: replay.speed,
+            results,
+            failed_ms: replay.failed_ms.map(|_| end_ms),
+            out_ms: None,
+        }
+    });
+    let mut players: Vec<_> = players.collect();
+    knock_out(&mut players, performance.rule);
+    let mismatch = (!unmatched.is_empty()).then(|| {
+        let names = unmatched.join(", ");
+        format!("Some hits by {names} aren't on any note, so the map may have changed since then")
+    });
+    (players, mismatch)
+}
+
 impl Stage {
     /// `notes` and `song_length_ms` are from before any changes.
     pub fn new(
@@ -286,23 +372,17 @@ impl Stage {
         let changes = performance.changes;
         let last_note_ms = |notes: &[Note]| notes.last().map_or(0.0, |n| f64::from(n.time_ms));
         let song_length_ms = song_length_ms.max(last_note_ms(notes));
-        let judged = performance.replay.as_ref().map_or(0, |replay| {
-            // Neither of these start from the first note if they are cut.
-            let first = notes.partition_point(|note| note.time_ms < replay.start_ms);
-            let skipped = notes.partition_point(|note| note.time_ms < changes.start_ms);
-            (first + replay.judged).saturating_sub(skipped)
-        });
+        let (players, mismatch) = watch(&performance, notes);
         let (notes, skipped) = changes.notes(notes);
         let after_last_ms = last_note_ms(&notes) + AFTER_LAST_NOTE_MS;
         let mut length_ms = changes.played_ms(song_length_ms).max(after_last_ms);
         if let Some(end_ms) = changes.end_ms {
             length_ms = length_ms.min(changes.played_ms(end_ms.into()));
         }
-        if let Some(replay) = &performance.replay
-            && replay.failed_ms.is_some()
-        {
-            let failed_ms = changes.played_ms(replay.end_ms().into());
-            length_ms = length_ms.min(failed_ms.max(0.0) + AFTER_LAST_NOTE_MS);
+        // There is nothing more to see once everybody has failed.
+        let outs: Option<Vec<_>> = players.iter().map(|player| player.out_ms).collect();
+        if let Some(last_ms) = outs.and_then(|outs| outs.into_iter().reduce(f64::max)) {
+            length_ms = length_ms.min(last_ms.max(0.0) + AFTER_LAST_NOTE_MS);
         }
         let mut stage = Self {
             notes,
@@ -313,12 +393,22 @@ impl Stage {
             profile,
             cursors: Vec::new(),
             performance,
-            judged,
-            results: Results::of_dance(&[], &[]),
-            unmatched_hits: 0,
+            results: Results::new(Vec::new()),
+            players,
+            mismatch,
             show_hud: true,
             length_ms,
         };
+        if let [player] = &mut stage.players[..] {
+            stage.results = std::mem::replace(&mut player.results, Results::new(Vec::new()));
+            stage.players.clear();
+        } else if !stage.players.is_empty() {
+            let players = stage.players.iter();
+            let players: Vec<_> = players
+                .map(|player| (&player.results, player.out_ms.unwrap_or(f64::INFINITY)))
+                .collect();
+            stage.results = Results::of_anyone(&players);
+        }
         stage.plan();
         stage
     }
@@ -326,7 +416,7 @@ impl Stage {
     pub fn set_options(&mut self, options: dance::Options) {
         let previous = std::mem::replace(&mut self.performance.options, options);
         let glows = |options: dance::Options| options.cursor != dance::Cursor::Rhythia;
-        let is_dance = self.performance.replay.is_none();
+        let is_dance = self.performance.replays.is_empty();
         if is_dance && (options.style, options.tag) != (previous.style, previous.tag) {
             self.plan();
         } else if options.length != previous.length || glows(options) != glows(previous) {
@@ -343,26 +433,17 @@ impl Stage {
         let Performance {
             options, changes, ..
         } = &self.performance;
-        let paths: Vec<Box<dyn Mover>> = match &self.performance.replay {
-            Some(replay) => {
-                let mut hits = replay.hits(changes);
-                // Any from outside the part being shown are for other notes.
-                let end_ms = changes.end_ms.map_or(f64::INFINITY, |ms| {
-                    changes.played_ms(ms.into()) - Results::ROUNDING_MS
-                });
-                hits.retain(|(time_ms, _)| (0.0..end_ms).contains(time_ms));
-                (self.results, self.unmatched_hits) =
-                    Results::of_replay(&self.notes, &hits, self.judged);
-                vec![Box::new(replay.track(changes))]
-            }
-            None => {
-                let tag = options.tag.max(1);
-                let paths = options.style.plan(&self.notes, self.length_ms, tag);
-                let movers: Vec<_> = paths.iter().map(|path| path as &dyn Mover).collect();
-                self.results = Results::of_dance(&self.notes, &movers);
-                let paths = paths.into_iter().map(|path| Box::new(path) as Box<_>);
-                paths.collect()
-            }
+        let paths: Vec<Box<dyn Mover>> = if self.performance.replays.is_empty() {
+            let tag = options.tag.max(1);
+            let paths = options.style.plan(&self.notes, self.length_ms, tag);
+            let movers: Vec<_> = paths.iter().map(|path| path as &dyn Mover).collect();
+            self.results = Results::of_dance(&self.notes, &movers);
+            let paths = paths.into_iter().map(|path| Box::new(path) as Box<_>);
+            paths.collect()
+        } else {
+            let replays = self.performance.replays.iter();
+            let tracks = replays.map(|replay| Box::new(replay.track(changes)) as Box<_>);
+            tracks.collect()
         };
         let cursors = paths.into_iter().map(|path| Dancer { path, glow: None });
         self.cursors = cursors.collect();
@@ -378,10 +459,15 @@ impl Stage {
             return;
         }
         // Long maps take a while, so they are done at the same time.
+        let paint = |i| match self.players.is_empty() {
+            true => Paint::Shared(i),
+            false => Paint::Fixed(players::colour(i, self.players.len())),
+        };
+        let paints: Vec<_> = (0..self.cursors.len()).map(paint).collect();
         std::thread::scope(|scope| {
-            for (i, cursor) in self.cursors.iter_mut().enumerate() {
+            for (cursor, paint) in self.cursors.iter_mut().zip(paints) {
                 scope.spawn(move || {
-                    cursor.glow = Some(Glow::new(options, i, &*cursor.path, START_MS, end_ms));
+                    cursor.glow = Some(Glow::new(options, paint, &*cursor.path, START_MS, end_ms));
                 });
             }
         });
@@ -391,13 +477,13 @@ impl Stage {
         self.performance.changes
     }
 
-    /// Says if the replay doesn't seem to be for this version of the map, which
-    /// is when some of its hits aren't on any note.
-    pub fn mismatch(&self) -> Option<String> {
-        (self.unmatched_hits > 0).then(|| {
-            let hits = self.unmatched_hits;
-            format!("{hits} hits aren't on any note, so the map may have changed since this replay")
-        })
+    /// Says if any replay doesn't seem to be for this version of the map.
+    pub fn mismatch(&self) -> Option<&str> {
+        self.mismatch.as_deref()
+    }
+
+    pub fn players(&self) -> &[Player] {
+        &self.players
     }
 
     /// How the whole of it went, or will go.
@@ -445,8 +531,14 @@ impl Stage {
 
         // With more than one cursor it follows the middle of them all, which
         // for mirror images is always that of the grid.
-        let positions = self.cursors.iter().map(|c| c.path.position(time_ms));
-        let middle = positions.sum::<Vec2>() / self.cursors.len() as f32;
+        let presences: Vec<_> = match &self.players[..] {
+            [] => vec![1.0; self.cursors.len()],
+            players => players.iter().map(|p| presence(p, time_ms)).collect(),
+        };
+        let positions = self.cursors.iter().zip(&presences);
+        let positions = positions.map(|(c, presence)| c.path.position(time_ms) * presence);
+        let total = presences.iter().sum::<f32>();
+        let middle = positions.sum::<Vec2>() / total.max(1e-3);
         let mirror = self.performance.options.mirror.max(1);
         let middle = if mirror > 1 { Vec2::ZERO } else { middle };
         let camera = middle * profile.parallax;
@@ -464,45 +556,115 @@ impl Stage {
         );
         let pixels_per_unit =
             view.height / 2.0 / (profile.camera_fov / 2.0).tan() / CAMERA_DISTANCE;
+        let mut writer = Writer {
+            typesetter,
+            pixels_per_unit,
+        };
         if self.show_hud {
-            self.add_panels(&mut frame, typesetter, &playfield, pixels_per_unit, time_ms);
+            self.add_panels(&mut frame, &mut writer, &playfield, time_ms);
         }
         let copies: Vec<_> = (0..mirror)
             .map(|i| playfield.turned(i as f32 / mirror as f32 * TAU))
             .collect();
         self.add_notes(&mut frame, &copies, time_ms);
 
+        let thickness = match self.players.is_empty() {
+            true => 1.0,
+            false => cursor_scale(presences.iter().sum(), self.players.len()),
+        };
         let is_alone = copies.len() * self.cursors.len() == 1;
         for (i, playfield) in copies.iter().enumerate() {
-            for cursor in &self.cursors {
+            for (which, (cursor, &presence)) in self.cursors.iter().zip(&presences).enumerate() {
+                if presence <= 0.0 {
+                    continue;
+                }
+                let scale = presence * thickness;
+                let position = cursor.path.position(time_ms);
                 let Some(glow) = &cursor.glow else {
-                    self.add_cursor(&mut frame, playfield, &*cursor.path, time_ms);
+                    let count = self.players.len();
+                    let colour = (count > 0).then(|| players::colour(which, count));
+                    let path = &*cursor.path;
+                    self.add_cursor(&mut frame, playfield, path, time_ms, scale, colour);
                     continue;
                 };
                 let before = (!is_alone).then(|| std::mem::take(&mut frame.draws));
-                let position = cursor.path.position(time_ms);
-                add_glow(&mut frame, playfield, glow, position, time_ms, i);
+                add_glow(&mut frame, playfield, glow, position, time_ms, i, scale);
                 if let Some(before) = before {
                     let draws = std::mem::replace(&mut frame.draws, before);
                     frame.glowing.push(draws);
                 }
             }
         }
+        if self.show_hud && !self.players.is_empty() {
+            self.add_players(&mut frame, typesetter, view, &playfield, time_ms);
+        }
         frame
     }
 
-    fn add_cursor(&self, frame: &mut Frame, playfield: &Plane, path: &dyn Mover, time_ms: f64) {
+    /// Adds how everyone in a knockout is doing.
+    fn add_players(
+        &self,
+        frame: &mut Frame,
+        typesetter: &mut Typesetter,
+        view: View,
+        playfield: &Plane,
+        time_ms: f64,
+    ) {
+        // It doesn't move with the camera, and is as big for any field of view.
+        let half_height = players::SCREEN_HEIGHT / 2.0;
+        let screen = Plane {
+            origin: Vec3::NEG_Z * (half_height / (self.profile.camera_fov / 2.0).tan()),
+            right: Vec3::X,
+            up: Vec3::Y,
+        };
+        let mut writer = Writer {
+            typesetter,
+            pixels_per_unit: view.height / players::SCREEN_HEIGHT,
+        };
+        let before = std::mem::take(&mut frame.draws);
+        for (i, (player, cursor)) in self.players.iter().zip(&self.cursors).enumerate() {
+            if let Some(out_ms) = player.out_ms {
+                let position = cursor.path.position(out_ms);
+                let colour = players::colour(i, self.players.len());
+                add_out(
+                    frame,
+                    &mut writer,
+                    playfield,
+                    player,
+                    position,
+                    colour,
+                    time_ms,
+                );
+            }
+        }
+        let half_width = half_height * view.width / view.height;
+        let players = &self.players;
+        add_list(frame, &mut writer, &screen, half_width, players, time_ms);
+        frame.over = std::mem::replace(&mut frame.draws, before);
+    }
+
+    /// Draws the game's own cursor, in another colour if there is one.
+    fn add_cursor(
+        &self,
+        frame: &mut Frame,
+        playfield: &Plane,
+        path: &dyn Mover,
+        time_ms: f64,
+        scale: f32,
+        colour: Option<Vec3>,
+    ) {
         let cursor = path.position(time_ms);
         let profile = &self.profile;
-        let size = Vec2::splat(CURSOR_SIZE * profile.cursor.scale);
+        let size = Vec2::splat(CURSOR_SIZE * profile.cursor.scale * scale);
         if let Some(trail) = &profile.trail {
             for stamp in trail_stamps(trail, size.x, path, time_ms) {
-                let colour = trail.colour.extend(stamp.opacity);
+                let colour = colour.unwrap_or(trail.colour).extend(stamp.opacity);
                 let size = size * stamp.scale;
                 frame.image(Image::Trail, playfield, stamp.position, size, colour);
             }
         }
-        let colour = profile.cursor.colour.extend(profile.cursor.opacity);
+        let colour = colour.unwrap_or(profile.cursor.colour);
+        let colour = colour.extend(profile.cursor.opacity);
         frame.image(Image::Cursor, playfield, cursor, size, colour);
     }
 
@@ -570,14 +732,7 @@ impl Stage {
     }
 
     /// Adds everything around the playfield. Panels tilt towards the camera.
-    fn add_panels(
-        &self,
-        frame: &mut Frame,
-        typesetter: &mut Typesetter,
-        playfield: &Plane,
-        pixels_per_unit: f32,
-        time_ms: f64,
-    ) {
+    fn add_panels(&self, frame: &mut Frame, writer: &mut Writer, playfield: &Plane, time_ms: f64) {
         let profile = &self.profile;
         let (sin, cos) = profile.panel_angle.sin_cos();
         let edge = |direction: Vec2| Plane {
@@ -601,24 +756,17 @@ impl Stage {
             ..edge(Vec2::X)
         };
 
-        let mut text = |frame: &mut Frame, plane: &Plane, text: &str, position, style: Style| {
-            let pixels = style.size.max_element() * pixels_per_unit * TEXT_SUPERSAMPLING;
-            let (glyphs, width) = typesetter.lay_out(
+        let text_colour = |opacity| profile.text_colour.extend(opacity);
+        let mut text = |frame: &mut Frame, plane: &Plane, text: &str, position, size, opacity| {
+            writer.text(
+                frame,
+                plane,
                 text,
-                0,
-                pixels.round().clamp(1.0, 512.0) as u32,
-                Alignment::Free,
+                position,
+                0.5,
+                size,
+                text_colour(opacity),
             );
-            let start = position - Vec2::X * width / 2.0 * style.size;
-            for glyph in glyphs {
-                let min = start + glyph.position * style.size;
-                let max = min + glyph.size * style.size;
-                frame.quad(Image::Glyphs, plane, min, max, glyph.uv, style.colour);
-            }
-        };
-        let style = |size, opacity| Style {
-            size,
-            colour: profile.text_colour.extend(opacity),
         };
 
         let tally = self.results.at(time_ms);
@@ -626,18 +774,12 @@ impl Stage {
         let elapsed_ms = song_ms.clamp(0.0, self.song_length_ms);
         if profile.song_info {
             let title = Vec2::new(0.0, 0.3411);
-            text(frame, &top, &self.title, title, style(TITLE_SIZE, 1.0));
+            text(frame, &top, &self.title, title, TITLE_SIZE, 1.0);
             let times = [elapsed_ms, self.song_length_ms]
                 .map(format_time)
                 .join(" / ");
             let position = Vec2::new(0.0, 0.1703);
-            text(
-                frame,
-                &top,
-                &times,
-                position,
-                style(TIME_SIZE, TIME_OPACITY),
-            );
+            text(frame, &top, &times, position, TIME_SIZE, TIME_OPACITY);
         }
         if let Some(bar) = profile.progress_bar {
             frame.bar(
@@ -653,6 +795,10 @@ impl Stage {
                 progress,
                 bar.colour.extend(bar.opacity),
             );
+        }
+        // Knockouts have a list of how everyone is doing instead.
+        if !self.players.is_empty() {
+            return;
         }
         if let Some(bar) = profile.health_bar {
             if tally.health < 1.0 {
@@ -671,10 +817,11 @@ impl Stage {
                 plane,
                 label,
                 label_y,
-                style(LABEL_SIZE, LABEL_OPACITY * opacity),
+                LABEL_SIZE,
+                LABEL_OPACITY * opacity,
             );
             let size = VALUE_SIZE * profile.value_size;
-            text(frame, plane, value, value_y, style(size, opacity));
+            text(frame, plane, value, value_y, size, opacity);
         };
         const UPPER: [f32; 2] = [1.0154, 0.8707];
         const LOWER: [f32; 2] = [-0.9224, -1.0671];
@@ -715,7 +862,7 @@ impl Stage {
 }
 
 /// Has no more than two decimal places, and only says 100% if it is.
-fn format_accuracy(accuracy: f64) -> String {
+pub(super) fn format_accuracy(accuracy: f64) -> String {
     let percent = (accuracy * 10_000.0).floor() / 100.0;
     format!("{percent}%")
 }
@@ -764,13 +911,14 @@ fn add_glow(
     cursor: Vec2,
     time_ms: f64,
     copy: usize,
+    scale: f32,
 ) {
     for dot in glow.dots(time_ms, copy) {
-        let size = Vec2::splat(dot.radius * 2.0);
+        let size = Vec2::splat(dot.radius * 2.0 * scale);
         let colour = dot.colour.extend(dot.opacity);
         frame.image(Image::GlowTrail, playfield, dot.position, size, colour);
     }
-    let size = Vec2::splat(glow.radius() * 2.0);
+    let size = Vec2::splat(glow.radius() * 2.0 * scale);
     let colour = glow.colour(time_ms, copy).extend(1.0);
     frame.image(Image::GlowCursor, playfield, cursor, size, colour);
     frame.image(Image::GlowCursorTop, playfield, cursor, size, Vec4::ONE);

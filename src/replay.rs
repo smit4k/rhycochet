@@ -2,6 +2,7 @@
 //! those in its database, in the same format.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
 use glam::Vec2;
@@ -10,6 +11,8 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use crate::changes::{Changes, Mod, Mods};
 use crate::dance::Mover;
 use crate::game::data_folder;
+use crate::judge::Results;
+use crate::map::Note;
 
 /// Versions are dates. This is the first to say whether the pitch was locked.
 const PITCH_LOCK_VERSION: u32 = 20260803;
@@ -259,6 +262,58 @@ impl Replay {
         }
     }
 
+    /// How a map is played when it is by all of these players at once: like the
+    /// first of them did. Notes are only further out if that is what everyone
+    /// had, as the cursors would leave the grid otherwise.
+    pub fn shared_changes(replays: &[Arc<Self>], part: Changes) -> Changes {
+        let Some(first) = replays.first() else {
+            return part;
+        };
+        let mut changes = first.changes(part);
+        let is_hard_rock = |replay: &Arc<Self>| replay.mods.has(Mod::HardRock);
+        if is_hard_rock(first) && !replays.iter().all(is_hard_rock) {
+            changes.mods.toggle(Mod::HardRock);
+        }
+        changes
+    }
+
+    /// Keeps those on the same map as the first, and says how many aren't.
+    pub fn on_one_map(mut replays: Vec<Self>) -> (Vec<Self>, usize) {
+        let before = replays.len();
+        if !replays.is_empty() {
+            let first = replays.remove(0);
+            replays.retain(|replay| replay.is_same_map(&first));
+            replays.insert(0, first);
+        }
+        let others = before - replays.len();
+        (replays, others)
+    }
+
+    fn is_same_map(&self, other: &Self) -> bool {
+        let is_same_id = !self.map_id.is_empty() && self.map_id == other.map_id;
+        is_same_id || self.map_hash == other.map_hash
+    }
+
+    /// What happens to each of the notes that are played with these changes,
+    /// when the map is watched with them. `notes` are from before any changes.
+    /// Also returns how many of the hits weren't on any note.
+    pub fn results(&self, notes: &[Note], changes: &Changes) -> (Results, usize) {
+        // This might not be how the player played it.
+        let own = self.changes(*changes);
+        let start = notes.partition_point(|note| note.time_ms < self.start_ms);
+        let skipped = notes.partition_point(|note| note.time_ms < own.start_ms);
+        let [start, end] = [start, start + self.judged].map(|i| i.saturating_sub(skipped));
+        let mut hits = self.hits(&own);
+        // Any from outside the part being shown are for other notes.
+        let end_ms = own.end_ms.map_or(f64::INFINITY, |ms| {
+            own.played_ms(ms.into()) - Results::ROUNDING_MS
+        });
+        hits.retain(|(time_ms, _)| (0.0..end_ms).contains(time_ms));
+        let (results, unmatched) = Results::of_replay(&own.notes(notes).0, &hits, start..end);
+        let scale = f64::from(own.speed) / f64::from(changes.speed);
+        (results.scaled(scale), unmatched)
+    }
+
     /// When the cursor was last seen.
     pub fn end_ms(&self) -> u32 {
         self.frames.last().map_or(0, |frame| frame.time_ms.max(0)) as u32
@@ -266,12 +321,13 @@ impl Replay {
 
     /// Where the cursor is while watching it with these changes.
     pub fn track(&self, changes: &Changes) -> Track {
+        let scale = changes.scale() / self.changes(*changes).scale();
         let mut points: Vec<(f64, Vec2)> = Vec::with_capacity(self.frames.len());
         for frame in &self.frames {
             let time_ms = changes.played_ms(frame.time_ms.into());
             match points.last_mut() {
-                Some(last) if last.0 >= time_ms => last.1 = frame.position,
-                _ => points.push((time_ms, frame.position)),
+                Some(last) if last.0 >= time_ms => last.1 = frame.position * scale,
+                _ => points.push((time_ms, frame.position * scale)),
             }
         }
         Track::new(&points)
@@ -279,7 +335,7 @@ impl Replay {
 
     /// When notes were hit while watching it with these changes, and where the
     /// cursor was.
-    pub fn hits(&self, changes: &Changes) -> Vec<(f64, Vec2)> {
+    fn hits(&self, changes: &Changes) -> Vec<(f64, Vec2)> {
         let hits = self.frames.iter().filter(|frame| frame.is_hit);
         hits.map(|frame| (changes.played_ms(frame.time_ms.into()), frame.position))
             .collect()

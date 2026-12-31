@@ -15,12 +15,13 @@ pub struct Renderer {
     typesetter: Typesetter,
     textured: wgpu::RenderPipeline,
     plain: wgpu::RenderPipeline,
+    /// The same, but for on top of the finished picture.
+    over: [wgpu::RenderPipeline; 2],
     projection: wgpu::Buffer,
     projection_bind_group: wgpu::BindGroup,
     images: Images,
     glyphs: wgpu::Texture,
     vertices: DynamicBuffer,
-    format: wgpu::TextureFormat,
     /// For smooth edges. If this is 1 then nothing is multisampled.
     samples: u32,
     /// Remade whenever the size of the target changes.
@@ -42,6 +43,10 @@ struct Layers {
     textures: Option<LayerTextures>,
 }
 
+/// Trails are many faint dots on top of each other. With only 8 bits rounding
+/// adds up, which makes their edges noisy.
+const LAYER_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+
 struct LayerTextures {
     size: wgpu::Extent3d,
     /// One cursor, and all of them.
@@ -50,12 +55,7 @@ struct LayerTextures {
 }
 
 impl Layers {
-    fn textures(
-        &mut self,
-        device: &wgpu::Device,
-        size: wgpu::Extent3d,
-        format: wgpu::TextureFormat,
-    ) -> &LayerTextures {
+    fn textures(&mut self, device: &wgpu::Device, size: wgpu::Extent3d) -> &LayerTextures {
         let textures = match self.textures.take() {
             Some(textures) if textures.size == size => textures,
             _ => {
@@ -66,7 +66,7 @@ impl Layers {
                         mip_level_count: 1,
                         sample_count: 1,
                         dimension: wgpu::TextureDimension::D2,
-                        format,
+                        format: LAYER_FORMAT,
                         usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                             | wgpu::TextureUsages::TEXTURE_BINDING,
                         texture_binding_view_dimension: None,
@@ -225,7 +225,7 @@ impl Renderer {
             immediate_size: 0,
         });
         let shader = device.create_shader_module(wgpu::include_wgsl!("shader.wgsl"));
-        let pipeline = |fragment, samples, blend| {
+        let pipeline = |fragment, format, samples, blend| {
             create_pipeline(device, format, samples, &layout, &shader, fragment, blend)
         };
         const NORMAL: wgpu::BlendState = wgpu::BlendState::ALPHA_BLENDING;
@@ -242,12 +242,13 @@ impl Renderer {
         Ok(Self {
             typesetter: Typesetter::new(vec![Box::new(font)], Vec::new())
                 .with_context(|| format!("could not use {}", profile.font))?,
-            textured: pipeline("textured", samples, NORMAL),
-            plain: pipeline("plain", samples, NORMAL),
+            textured: pipeline("textured", format, samples, NORMAL),
+            plain: pipeline("plain", format, samples, NORMAL),
+            over: ["textured", "plain"].map(|name| pipeline(name, format, 1, NORMAL)),
             layers: Layers {
-                draw: pipeline("textured", 1, NORMAL),
-                add: pipeline("copy", 1, add),
-                finish: pipeline("copy", 1, on_top),
+                draw: pipeline("textured", LAYER_FORMAT, 1, NORMAL),
+                add: pipeline("copy", LAYER_FORMAT, 1, add),
+                finish: pipeline("copy", format, 1, on_top),
                 image_layout,
                 sampler,
                 textures: None,
@@ -264,7 +265,6 @@ impl Renderer {
             images,
             glyphs,
             vertices: DynamicBuffer::new(device),
-            format,
             samples,
             multisampled: None,
         })
@@ -342,6 +342,18 @@ impl Renderer {
             let areas: Vec<_> = areas.collect();
             self.draw_glowing(device, &mut encoder, &target, size, &frame.glowing, &areas);
         }
+        if !frame.over.is_empty() {
+            let store = wgpu::StoreOp::Store;
+            let mut pass = begin_pass(&mut encoder, &target, None, wgpu::LoadOp::Load, store);
+            pass.set_bind_group(0, &self.projection_bind_group, &[]);
+            pass.set_vertex_buffer(0, self.vertices.buffer.slice(..));
+            for draw in frame.over {
+                let image = self.images.get(draw.image);
+                pass.set_pipeline(&self.over[usize::from(image.is_none())]);
+                pass.set_bind_group(1, image.unwrap_or(&self.images.glyphs), &[]);
+                pass.draw(draw.vertices, 0..1);
+            }
+        }
         queue.submit([encoder.finish()]);
     }
 
@@ -356,8 +368,7 @@ impl Renderer {
         cursors: &[Vec<Draw>],
         areas: &[[u32; 4]],
     ) {
-        let format = self.format;
-        let textures = self.layers.textures(device, size, format);
+        let textures = self.layers.textures(device, size);
         let [one, all] = &textures.views;
         let [one_image, all_images] = textures.bind_groups.clone();
         let (one, all) = (one.clone(), all.clone());

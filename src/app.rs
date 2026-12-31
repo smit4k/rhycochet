@@ -490,7 +490,7 @@ impl Running {
             }
             WindowEvent::HoveredFile(_) => launcher.dragging_file = true,
             WindowEvent::HoveredFileCancelled => launcher.dragging_file = false,
-            WindowEvent::DroppedFile(path) => launcher.dropped(&path, &self.display),
+            WindowEvent::DroppedFile(path) => launcher.dropped(path),
             _ => {}
         }
     }

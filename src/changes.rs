@@ -143,21 +143,27 @@ impl Changes {
         f64::from(self.start_ms) + played_ms * f64::from(self.speed)
     }
 
-    /// The notes that are played and how many were left out before them.
-    pub fn notes(&self, notes: &[Note]) -> (Vec<Note>, usize) {
-        let end_ms = self.end_ms.unwrap_or(u32::MAX);
-        let start = notes.partition_point(|note| note.time_ms < self.start_ms);
-        let end = notes.partition_point(|note| note.time_ms <= end_ms);
+    /// How far notes are from the middle compared to normal, which is negative
+    /// if they are on the other side.
+    pub fn scale(&self) -> Vec2 {
         let side = |flipped| if flipped { -1.0 } else { 1.0 };
         let both = self.mods.has(Mod::DoubleMirror);
         let sides = Vec2::new(side(both || self.mods.has(Mod::Mirror)), side(both));
         // The borders stay where they are, but even the outer notes can still be
         // hit from inside them.
         let is_hard_rock = self.mods.has(Mod::HardRock);
-        let scale = if is_hard_rock { HARD_ROCK_SCALE } else { 1.0 };
+        sides * if is_hard_rock { HARD_ROCK_SCALE } else { 1.0 }
+    }
+
+    /// The notes that are played and how many were left out before them.
+    pub fn notes(&self, notes: &[Note]) -> (Vec<Note>, usize) {
+        let end_ms = self.end_ms.unwrap_or(u32::MAX);
+        let start = notes.partition_point(|note| note.time_ms < self.start_ms);
+        let end = notes.partition_point(|note| note.time_ms <= end_ms);
+        let scale = self.scale();
         let played = notes[start..end.max(start)].iter().map(|note| Note {
             time_ms: self.played_ms(note.time_ms.into()).round() as u32,
-            position: note.position * sides * scale,
+            position: note.position * scale,
         });
         (played.collect(), start)
     }

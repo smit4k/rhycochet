@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Sender, channel};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use clap::ValueEnum;
 use glam::Vec2;
 use winit::event_loop::EventLoopProxy;
@@ -23,6 +23,7 @@ use crate::audio::Song;
 use crate::changes::Changes;
 use crate::dance::{Options, Style};
 use crate::game::{Game, GameFiles, Profile};
+use crate::knockout::{MAX_PLAYERS, Rule};
 use crate::library::{self, Entry};
 use crate::map::Map;
 use crate::record::{self, Job, Recording};
@@ -65,6 +66,8 @@ pub enum Message {
     /// A map's song has been changed to how it will be played.
     Changed(PathBuf, Changes, Box<Song>),
     Picked(Pick, PathBuf),
+    /// Maps or replays to open.
+    Opened(Vec<PathBuf>),
     /// The maps in a folder.
     Listed(PathBuf, Vec<Entry>),
 }
@@ -112,6 +115,9 @@ enum Action {
     /// Stops watching a replay, if there is one.
     Dance(Style),
     Watch(Watching),
+    /// Adds a replay to those being shown, or takes it away.
+    ToggleReplay(Watching),
+    SetRule(Rule),
     SetChanges(Changes),
     SetSettings(Settings),
     RemoveMapsFolder,
@@ -148,7 +154,8 @@ enum Menu {
 enum Watching {
     /// By its number.
     Score(i64),
-    Opened,
+    /// By its place in [`Selected::opened`].
+    Opened(usize),
 }
 
 /// The map being shown.
@@ -163,10 +170,10 @@ struct Selected {
     changing: Option<(Changes, Arc<()>)>,
     /// The player's own, newest first.
     scores: Vec<Score>,
-    /// From a file that was opened.
-    opened_replay: Option<Arc<Replay>>,
-    /// The one to show instead of a dance.
-    replay: Option<(Watching, Arc<Replay>)>,
+    /// From files.
+    opened: Vec<Arc<Replay>>,
+    /// Those to show instead of a dance. More than one is a knockout.
+    watched: Vec<(Watching, Arc<Replay>)>,
     since: Instant,
 }
 
@@ -222,6 +229,9 @@ pub struct Launcher {
     play_when_ready: bool,
     /// Whether a file is being dragged over the window.
     pub dragging_file: bool,
+    /// Those that were dropped since the last frame. They arrive one at a time,
+    /// but should be opened together.
+    dropped: Vec<PathBuf>,
     animation: view::Animation,
     /// What is open, and where its bottom left is.
     menu: Option<(Menu, Vec2)>,
@@ -263,6 +273,7 @@ impl Launcher {
             error: None,
             play_when_ready: false,
             dragging_file: false,
+            dropped: Vec::new(),
             animation: view::Animation::new(&saved),
             menu: None,
             menu_scroll: 0.0,
@@ -289,7 +300,7 @@ impl Launcher {
             .filter(|path| path.is_file());
         let first = launcher.entries().next().map(|entry| entry.path.clone());
         match (map, last.or(first)) {
-            (Some(path), _) => launcher.open(&path),
+            (Some(path), _) => launcher.open(&[path]),
             (None, Some(path)) => launcher.try_select(&path),
             (None, None) => {}
         }
@@ -417,7 +428,8 @@ impl Launcher {
                     Performance {
                         options: self.saved.dance,
                         changes: self.changes(),
-                        replay: selected.replay.as_ref().map(|(_, replay)| replay.clone()),
+                        replays: self.replays(),
+                        rule: self.saved.rule,
                     },
                 );
                 stage.show_hud = self.saved.show_hud;
@@ -427,42 +439,63 @@ impl Launcher {
         })
     }
 
-    fn replay(&self) -> Option<&Replay> {
-        let (_, replay) = self.selected.as_ref()?.replay.as_ref()?;
-        Some(replay)
+    fn replays(&self) -> Vec<Arc<Replay>> {
+        let watched = self.selected.iter().flat_map(|selected| &selected.watched);
+        watched.map(|(_, replay)| replay.clone()).collect()
+    }
+
+    fn is_replay(&self) -> bool {
+        self.selected
+            .as_ref()
+            .is_some_and(|selected| !selected.watched.is_empty())
     }
 
     /// How the selected map is played, which replays mostly decide themselves.
     fn changes(&self) -> Changes {
-        let chosen = self.saved.changes;
-        self.replay()
-            .map_or(chosen, |replay| replay.changes(chosen))
+        Replay::shared_changes(&self.replays(), self.saved.changes)
     }
 
-    fn watch(&mut self, watching: Watching) -> Result<()> {
-        self.error = None;
+    fn load_replay(&self, watching: Watching) -> Result<(Watching, Arc<Replay>)> {
         let replay = match watching {
             Watching::Score(id) => Arc::new(Replay::load(id)?),
-            Watching::Opened => {
+            Watching::Opened(i) => {
                 let selected = self.selected.as_ref().context("no map is selected")?;
-                let opened = selected.opened_replay.clone();
+                let opened = selected.opened.get(i).cloned();
                 opened.context("there is no replay to watch")?
             }
         };
-        self.set_replay(Some((watching, replay)))?;
-        if let Some(mismatch) = self.stage.as_ref().and_then(Stage::mismatch) {
-            self.error = Some(mismatch);
-        }
-        Ok(())
+        Ok((watching, replay))
     }
 
-    fn set_replay(&mut self, replay: Option<(Watching, Arc<Replay>)>) -> Result<()> {
+    fn toggle_replay(&mut self, watching: Watching) -> Result<()> {
+        let selected = self.selected.as_ref().context("no map is selected")?;
+        let mut watched = selected.watched.clone();
+        match watched.iter().position(|(other, _)| *other == watching) {
+            Some(i) => {
+                watched.remove(i);
+            }
+            None => {
+                ensure!(
+                    watched.len() < MAX_PLAYERS,
+                    "a knockout can have up to {MAX_PLAYERS} players"
+                );
+                watched.push(self.load_replay(watching)?);
+            }
+        }
+        self.watch(watched)
+    }
+
+    fn watch(&mut self, replays: Vec<(Watching, Arc<Replay>)>) -> Result<()> {
+        self.error = None;
         self.play_when_ready = false;
         if let Some(selected) = &mut self.selected {
-            selected.replay = replay;
+            selected.watched = replays;
             selected.since = Instant::now();
         }
-        self.update_stage()
+        self.update_stage()?;
+        let mismatch = self.stage.as_ref().and_then(Stage::mismatch);
+        self.error = mismatch.map(ToOwned::to_owned);
+        Ok(())
     }
 
     fn dance(&mut self, style: Style) -> Result<()> {
@@ -470,9 +503,8 @@ impl Launcher {
             style,
             ..self.saved.dance
         });
-        if self.replay().is_some() {
-            self.error = None;
-            self.set_replay(None)?;
+        if self.is_replay() {
+            self.watch(Vec::new())?;
         }
         Ok(())
     }
@@ -487,7 +519,7 @@ impl Launcher {
 
     fn set_changes(&mut self, changes: Changes) -> Result<()> {
         let previous = self.changes();
-        self.saved.changes = if self.replay().is_some() {
+        self.saved.changes = if self.is_replay() {
             Changes {
                 start_ms: changes.start_ms,
                 end_ms: changes.end_ms,
@@ -602,8 +634,8 @@ impl Launcher {
             changed_song: None,
             changing: None,
             scores,
-            opened_replay: None,
-            replay: None,
+            opened: Vec::new(),
+            watched: Vec::new(),
             since: Instant::now(),
         });
         // These were for the previous map.
@@ -624,13 +656,18 @@ impl Launcher {
         }
     }
 
-    /// Opens a map or replay from anywhere.
-    fn open(&mut self, path: &Path) {
-        let result = if replay::is_replay(path) {
-            self.open_replay(path)
-        } else {
-            self.open_map(path)
-        };
+    /// Opens maps or replays from anywhere. If there are maps then only the last
+    /// is shown, but replays are all shown together.
+    fn open(&mut self, paths: &[PathBuf]) {
+        let (replays, maps): (Vec<_>, Vec<_>) =
+            paths.iter().partition(|path| replay::is_replay(path));
+        let mut result = Ok(());
+        for map in maps {
+            result = result.and(self.open_map(map));
+        }
+        if !replays.is_empty() {
+            result = result.and(self.open_replays(&replays));
+        }
         if let Err(error) = result {
             self.show_error(&error);
         }
@@ -649,9 +686,14 @@ impl Launcher {
         Ok(())
     }
 
-    /// Shows a replay on its map, which has to be one that the player has.
-    fn open_replay(&mut self, path: &Path) -> Result<()> {
-        let replay = Replay::read(path)?;
+    /// Shows replays on their map, which has to be one that the player has.
+    fn open_replays(&mut self, paths: &[&PathBuf]) -> Result<()> {
+        let mut replays = Vec::new();
+        for path in paths {
+            replays.push(Replay::read(path)?);
+        }
+        let (replays, others) = Replay::on_one_map(replays);
+        let replay = replays.first().context("there is no replay to watch")?;
         let selected = self.selected.as_ref();
         // It might only be selected, and not in the game's library.
         let is_selected = selected
@@ -663,23 +705,49 @@ impl Launcher {
             Err(error) if !is_selected => return Err(error),
             _ => {}
         }
-        if let Some(selected) = &mut self.selected {
-            selected.opened_replay = Some(Arc::new(replay));
+        let selected = self.selected.as_mut().context("no map is selected")?;
+        let opened = &mut selected.opened;
+        let mut watched = Vec::new();
+        for replay in replays {
+            let place = opened.iter().position(|other| **other == replay);
+            let place = place.unwrap_or_else(|| {
+                opened.push(Arc::new(replay));
+                opened.len() - 1
+            });
+            let watching = Watching::Opened(place);
+            if !watched.iter().any(|(other, _)| *other == watching) {
+                watched.push((watching, opened[place].clone()));
+            }
         }
-        self.watch(Watching::Opened)
+        let left_out = watched.len().saturating_sub(MAX_PLAYERS);
+        watched.truncate(MAX_PLAYERS);
+        self.watch(watched)?;
+        ensure!(
+            left_out == 0,
+            "a knockout can have up to {MAX_PLAYERS} players, so {left_out} were left out"
+        );
+        ensure!(others == 0, "left out replays on other maps ({others})");
+        Ok(())
     }
 
-    pub fn dropped(&mut self, path: &Path, display: &Display) {
+    pub fn dropped(&mut self, path: PathBuf) {
         self.dragging_file = false;
-        let pick = if path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("json"))
-        {
-            Pick::Settings
-        } else {
-            Pick::Map
+        self.dropped.push(path);
+    }
+
+    fn open_dropped(&mut self, display: &Display) {
+        let is_settings = |path: &PathBuf| {
+            path.extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("json"))
         };
-        self.message(Message::Picked(pick, path.to_owned()), display);
+        let dropped = std::mem::take(&mut self.dropped);
+        let (settings, others): (Vec<_>, Vec<_>) = dropped.into_iter().partition(is_settings);
+        for path in settings {
+            self.message(Message::Picked(Pick::Settings, path), display);
+        }
+        if !others.is_empty() {
+            self.open(&others);
+        }
     }
 
     pub fn message(&mut self, message: Message, display: &Display) {
@@ -709,8 +777,12 @@ impl Launcher {
                 }
                 Ok(())
             }
+            Message::Opened(paths) => {
+                self.open(&paths);
+                Ok(())
+            }
             Message::Picked(Pick::Map, path) => {
-                self.open(&path);
+                self.open(&[path]);
                 Ok(())
             }
             Message::Picked(Pick::Settings, path) => {
@@ -823,6 +895,7 @@ impl Launcher {
         size: Vec2,
     ) -> bool {
         self.check_recording();
+        self.open_dropped(display);
         let (action, preview_size) = self.view(ui, size);
         self.draw_preview(display, preview_size);
         let preview = self.stage.as_ref().and(self.preview.as_ref());
@@ -854,7 +927,15 @@ impl Launcher {
                 Ok(())
             }
             Some(Action::Dance(style)) => self.dance(style),
-            Some(Action::Watch(watching)) => self.watch(watching),
+            Some(Action::Watch(watching)) => self
+                .load_replay(watching)
+                .and_then(|replay| self.watch(vec![replay])),
+            Some(Action::ToggleReplay(watching)) => self.toggle_replay(watching),
+            Some(Action::SetRule(rule)) => {
+                self.saved.rule = rule;
+                self.saved.save();
+                self.update_stage()
+            }
             Some(Action::SetChanges(changes)) => self.set_changes(changes),
             Some(Action::SetSettings(settings)) => self.set_settings(settings, display),
             Some(Action::RemoveMapsFolder) => {
@@ -982,7 +1063,7 @@ fn pick_file(pick: Pick, window: &Window, proxy: EventLoopProxy<Message>) {
     let dialog = rfd::FileDialog::new().set_parent(window);
     let dialog = match pick {
         Pick::Map => dialog
-            .set_title("Open a map or replay")
+            .set_title("Open a map or replays")
             .add_filter("Rhythia maps and replays", &["sspm", "rhc", "rhr"]),
         Pick::Settings => dialog
             .set_title("Open Rhythia settings")
@@ -997,6 +1078,13 @@ fn pick_file(pick: Pick, window: &Window, proxy: EventLoopProxy<Message>) {
             .add_filter("ffmpeg", &["exe"]),
     };
     std::thread::spawn(move || {
+        if pick == Pick::Map {
+            if let Some(paths) = dialog.pick_files() {
+                // If this fails then the window is closed.
+                let _ = proxy.send_event(Message::Opened(paths));
+            }
+            return;
+        }
         let path = match pick {
             Pick::MapsFolder | Pick::VideosFolder => dialog.pick_folder(),
             _ => dialog.pick_file(),

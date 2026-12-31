@@ -5,6 +5,7 @@ pub mod dance;
 pub mod game;
 pub mod gpu;
 pub mod judge;
+pub mod knockout;
 mod launcher;
 mod library;
 pub mod map;

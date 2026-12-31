@@ -56,11 +56,19 @@ const LAYERS: [Layer; 2] = [
     },
 ];
 
+/// What decides the colour of a cursor.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Paint {
+    /// The options do, for one of the cursors that share the notes.
+    Shared(usize),
+    /// It is always this one, everywhere.
+    Fixed(Vec3),
+}
+
 /// Where the cursor has been, so that its trail can be drawn at any time.
 pub struct Glow {
     pub options: Options,
-    /// Which of the cursors that share the notes this is.
-    index: usize,
+    paint: Paint,
     start_ms: f64,
     steps: Vec<Step>,
 }
@@ -83,7 +91,7 @@ pub struct Dot {
 impl Glow {
     pub fn new(
         options: Options,
-        index: usize,
+        paint: Paint,
         mover: &dyn Mover,
         start_ms: f64,
         end_ms: f64,
@@ -110,7 +118,7 @@ impl Glow {
         }
         Self {
             options,
-            index,
+            paint,
             start_ms,
             steps,
         }
@@ -120,7 +128,7 @@ impl Glow {
     /// is for.
     pub fn colour(&self, time_ms: f64, copy: usize) -> Vec3 {
         let now = self.now(time_ms);
-        colour(self.hue(time_ms, time_ms, now.distance, 1.0) + self.hue_of(copy))
+        self.colour_of(self.hue(time_ms, time_ms, now.distance, 1.0) + self.hue_of(copy))
     }
 
     pub fn radius(&self) -> f32 {
@@ -172,7 +180,7 @@ impl Glow {
                 radius: self.radius()
                     * layer.size
                     * END_SIZE.lerp(1.0, smoothstep(end, 1.0, along)),
-                colour: colour(hue + layer.hue),
+                colour: self.colour_of(hue + layer.hue),
                 opacity: smoothstep(end, 1.0 - layer.length * 2.0 / 3.0, along),
             })
         });
@@ -197,7 +205,18 @@ impl Glow {
     /// evenly over the mirror images.
     fn hue_of(&self, copy: usize) -> f32 {
         let part = copy as f32 / self.options.mirror.max(1) as f32;
-        self.index as f32 * TAG_HUE + part * 360.0
+        let index = match self.paint {
+            Paint::Shared(index) => index,
+            Paint::Fixed(_) => 0,
+        };
+        index as f32 * TAG_HUE + part * 360.0
+    }
+
+    fn colour_of(&self, hue: f32) -> Vec3 {
+        match self.paint {
+            Paint::Shared(_) => colour(hue),
+            Paint::Fixed(colour) => colour,
+        }
     }
 
     /// The hue, in degrees, of where the cursor was `then_ms`.
@@ -215,7 +234,7 @@ impl Glow {
 }
 
 /// The brightest colour of a hue, which is in degrees.
-fn colour(hue: f32) -> Vec3 {
+pub fn colour(hue: f32) -> Vec3 {
     let hue = hue / 60.0;
     let channel =
         |offset: f32| (((hue + offset).rem_euclid(6.0) - 3.0).abs() - 1.0).clamp(0.0, 1.0);
@@ -282,7 +301,7 @@ mod tests {
             cursor,
             ..Options::default()
         };
-        Glow::new(options, 0, &Moving, 0.0, 10_000.0)
+        Glow::new(options, Paint::Shared(0), &Moving, 0.0, 10_000.0)
     }
 
     #[test]
@@ -341,7 +360,8 @@ mod tests {
             mirror: 3,
             ..Options::default()
         };
-        let [first, second] = [0, 1].map(|i| Glow::new(options, i, &Moving, 0.0, 5000.0));
+        let [first, second] =
+            [0, 1].map(|i| Glow::new(options, Paint::Shared(i), &Moving, 0.0, 5000.0));
         assert_eq!(first.colour(0.0, 0), Vec3::X);
         assert!(first.colour(0.0, 1).abs_diff_eq(Vec3::Y, 1e-3));
         assert!(first.colour(0.0, 2).abs_diff_eq(Vec3::Z, 1e-3));
@@ -349,6 +369,13 @@ mod tests {
         let dot = |copy| first.dots(4000.0, copy).last().unwrap().colour;
         assert!(dot(1).abs_diff_eq(first.colour(4000.0, 1), 1e-2));
         assert_ne!(dot(0), dot(1));
+
+        let fixed = Glow::new(options, Paint::Fixed(Vec3::Y), &Moving, 0.0, 5000.0);
+        for (time_ms, copy) in [(0.0, 0), (4000.0, 1)] {
+            assert_eq!(fixed.colour(time_ms, copy), Vec3::Y);
+            let dots = fixed.dots(time_ms, copy);
+            assert!(dots.iter().all(|dot| dot.colour == Vec3::Y));
+        }
     }
 
     #[test]

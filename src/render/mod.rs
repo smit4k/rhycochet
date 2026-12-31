@@ -6,6 +6,7 @@
 //! were measured from a recording of it.
 
 mod glow;
+mod players;
 pub(crate) mod renderer;
 mod stage;
 pub(crate) mod text;

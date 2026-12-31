@@ -581,6 +581,10 @@ impl Stage {
         });
     }
 
+    pub fn performance(&self) -> &Performance {
+        &self.performance
+    }
+
     pub fn changes(&self) -> Changes {
         self.performance.changes
     }

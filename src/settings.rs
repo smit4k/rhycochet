@@ -18,6 +18,8 @@ pub struct Settings {
     pub graphics: Graphics,
     pub audio: Audio,
     pub video: Video,
+    /// Whether to show what is being watched on Discord.
+    pub discord: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -124,6 +126,7 @@ impl Settings {
                 quality: named(&json["video_quality"]),
                 encoder: named(&json["video_encoder"]),
             },
+            discord: flag("discord", true),
         }
     }
 
@@ -132,6 +135,7 @@ impl Settings {
             graphics,
             audio,
             video,
+            discord,
         } = self;
         json!({
             "resolution": graphics.resolution.map(|[_, height]| height),
@@ -146,6 +150,7 @@ impl Settings {
             "video_fps": video.fps,
             "video_quality": name(video.quality),
             "video_encoder": name(video.encoder),
+            "discord": discord,
         })
     }
 }
@@ -175,6 +180,7 @@ mod tests {
                 quality: Quality::Low,
                 encoder: Encoder::Gpu,
             },
+            discord: false,
         };
         assert_eq!(Settings::from_json(&settings.to_json()), settings);
         let default = Settings::default();

@@ -22,6 +22,7 @@ use crate::app::Display;
 use crate::audio::Song;
 use crate::changes::Changes;
 use crate::dance::{Options, Style};
+use crate::discord::Status;
 use crate::game::{Game, GameFiles, Profile};
 use crate::knockout::{MAX_PLAYERS, Rule};
 use crate::library::{self, Entry};
@@ -885,6 +886,14 @@ impl Launcher {
 
     fn can_play(&self) -> bool {
         self.stage.is_some() && self.renderer.is_some()
+    }
+
+    /// What to show on Discord.
+    pub fn status(&self) -> Status {
+        match self.tab {
+            Some(_) => Status::ChangingSettings,
+            None => Status::ChoosingMap,
+        }
     }
 
     /// Draws a frame. Returns whether to start playing.

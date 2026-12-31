@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use glam::{Vec2, Vec4};
@@ -15,6 +15,7 @@ use winit::keyboard::{Key, NamedKey};
 use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
 
 use crate::audio::{Playback, Song};
+use crate::discord::{Discord, Status, Watching};
 use crate::game::Game;
 use crate::gpu::Gpu;
 use crate::launcher::{Launcher, Message, saved_settings};
@@ -104,10 +105,13 @@ struct Running {
     /// is a frame being drawn. The launcher always has it, as there is no use
     /// in drawing more often.
     changed_vsync: Option<bool>,
+    /// `None` if it is turned off.
+    discord: Option<Discord>,
 }
 
 /// A map being played.
 struct Playing {
+    title: String,
     scene: Scene,
     playback: Playback,
     graphics: Graphics,
@@ -118,14 +122,31 @@ struct Playing {
 }
 
 impl Playing {
-    fn new(scene: Scene, playback: Playback, graphics: Graphics) -> Self {
+    fn new(title: String, scene: Scene, playback: Playback, graphics: Graphics) -> Self {
         Self {
+            title,
             scene,
             playback,
             limiter: Limiter::new(graphics.fps_limit),
             counter: Counter::new(),
             graphics,
             picture: None,
+        }
+    }
+
+    fn status(&mut self) -> Status {
+        let stage = &self.scene.stage;
+        let performance = stage.performance();
+        let what = match &performance.replays[..] {
+            [] => Watching::Dance(performance.options.style),
+            [replay] => Watching::Replay(replay.player.clone()),
+            replays => Watching::Knockout(replays.len()),
+        };
+        let left_ms = (stage.length_ms() - self.playback.time_ms()).max(0.0);
+        Status::Watching {
+            title: self.title.clone(),
+            what,
+            ends: SystemTime::now() + Duration::from_secs_f64(left_ms / 1000.0),
         }
     }
 
@@ -305,7 +326,9 @@ impl App {
         let running = match start {
             Start::Launcher(map) => {
                 let launcher = Launcher::new(&display, self.proxy.clone(), map);
+                let discord = launcher.settings().discord;
                 Running {
+                    discord: discord.then(|| Discord::new(launcher.status())),
                     display,
                     launcher: Some(launcher),
                     ui,
@@ -315,7 +338,10 @@ impl App {
             }
             Start::Play(play) => {
                 let Settings {
-                    graphics, audio, ..
+                    graphics,
+                    audio,
+                    discord,
+                    ..
                 } = play.settings;
                 display.set_vsync(graphics.vsync);
                 let scene = Scene {
@@ -325,11 +351,13 @@ impl App {
                 // The renderer takes a moment to set up, so the song must come
                 // second.
                 let playback = play.song.play(audio)?;
+                let mut playing = Playing::new(play.title, scene, playback, graphics);
                 Running {
+                    discord: discord.then(|| Discord::new(playing.status())),
                     display,
                     launcher: None,
                     ui,
-                    playing: Some(Playing::new(scene, playback, graphics)),
+                    playing: Some(playing),
                     changed_vsync: None,
                 }
             }
@@ -386,6 +414,13 @@ impl Running {
             } else {
                 CursorIcon::Default
             });
+            let status = launcher.status();
+            match &mut self.discord {
+                // It could have just been turned on or off.
+                _ if !launcher.settings().discord => self.discord = None,
+                None => self.discord = Some(Discord::new(status)),
+                Some(discord) => discord.show(status),
+            }
             if play {
                 self.play()?;
             }
@@ -422,7 +457,11 @@ impl Running {
                         window.set_fullscreen(Some(Fullscreen::Borderless(None)));
                     }
                     self.changed_vsync = Some(graphics.vsync);
-                    self.playing = Some(Playing::new(scene, playback, graphics));
+                    let mut playing = Playing::new(title, scene, playback, graphics);
+                    if let Some(discord) = &mut self.discord {
+                        discord.show(playing.status());
+                    }
+                    self.playing = Some(playing);
                 }
                 Err(error) => launcher.finished(scene, Err(error)),
             }

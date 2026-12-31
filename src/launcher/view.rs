@@ -68,7 +68,7 @@ impl Animation {
             show_selected: false,
             look: None,
             hud: f32::from(saved.show_hud),
-            switches: Switches::new(&saved.settings.graphics),
+            switches: Switches::new(&saved.settings),
         }
     }
 

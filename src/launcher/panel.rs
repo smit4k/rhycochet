@@ -28,14 +28,25 @@ pub enum Tab {
     Audio,
     Recording,
     Folders,
+    Discord,
 }
 
-/// Where each switch on the graphics page is, from 0 for off to 1 for on.
-pub struct Switches([f32; 3]);
+/// Where each switch is, from 0 for off to 1 for on.
+pub struct Switches([f32; 4]);
+
+/// Which of them isn't on the graphics page.
+const DISCORD_SWITCH: usize = 3;
 
 impl Switches {
-    pub fn new(graphics: &Graphics) -> Self {
-        Self([graphics.fullscreen, graphics.vsync, graphics.show_fps].map(f32::from))
+    pub fn new(settings: &Settings) -> Self {
+        let graphics = &settings.graphics;
+        let on = [
+            graphics.fullscreen,
+            graphics.vsync,
+            graphics.show_fps,
+            settings.discord,
+        ];
+        Self(on.map(f32::from))
     }
 }
 
@@ -68,6 +79,7 @@ impl Launcher {
             (Tab::Audio, "Audio"),
             (Tab::Recording, "Recording"),
             (Tab::Folders, "Folders"),
+            (Tab::Discord, "Discord"),
         ]
         .into_iter()
         .enumerate()
@@ -104,6 +116,13 @@ impl Launcher {
             Tab::Audio => view_audio(ui, content, &mut changed.audio),
             Tab::Recording => action = self.view_video(ui, content, &mut changed.video),
             Tab::Folders => action = self.view_folders(ui, content),
+            Tab::Discord => {
+                let name = "Rich Presence";
+                let help = "Show what you're watching on your profile";
+                let y = label(ui, content, 0, name, help);
+                let on = &mut changed.discord;
+                self.view_switch(ui, content, y, DISCORD_SWITCH, on, seconds);
+            }
         }
         // Only what is on this page goes back to its default.
         let mut default = settings;
@@ -112,6 +131,7 @@ impl Launcher {
             Tab::Audio => default.audio = Settings::default().audio,
             Tab::Recording => default.video = Settings::default().video,
             Tab::Folders => {}
+            Tab::Discord => default.discord = Settings::default().discord,
         }
         if settings != default && text_button(ui, "Use defaults", left, panel.max.y - 26.0) {
             changed = default;
@@ -195,14 +215,27 @@ impl Launcher {
         {
             let row = i + 3;
             let y = label(ui, area, row, name, help);
-            let whole = Rect::new(area.min.x, y - 22.0, area.size().x, 44.0);
-            if ui.button(whole, whole).clicked {
-                *on = !*on;
-            }
-            let position = &mut self.animation.switches.0[i];
-            approach(position, f32::from(*on), seconds);
-            switch(ui, right - SWITCH_WIDTH, y, *position);
+            self.view_switch(ui, area, y, i, on, seconds);
         }
+    }
+
+    /// Adds a switch to the row whose middle is at `y`.
+    fn view_switch(
+        &mut self,
+        ui: &mut Ui,
+        area: Rect,
+        y: f32,
+        index: usize,
+        on: &mut bool,
+        seconds: f32,
+    ) {
+        let whole = Rect::new(area.min.x, y - 22.0, area.size().x, 44.0);
+        if ui.button(whole, whole).clicked {
+            *on = !*on;
+        }
+        let position = &mut self.animation.switches.0[index];
+        approach(position, f32::from(*on), seconds);
+        switch(ui, area.max.x - SWITCH_WIDTH, y, *position);
     }
 
     fn view_video(&self, ui: &mut Ui, area: Rect, video: &mut Video) -> Option<Action> {

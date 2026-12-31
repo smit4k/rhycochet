@@ -3,6 +3,7 @@
 
 mod files;
 mod profile;
+mod skin;
 
 use std::path::Path;
 
@@ -13,7 +14,7 @@ use crate::audio::{Sound, Sounds};
 
 pub use files::GameFiles;
 pub use profile::data_folder;
-pub use profile::{BackgroundImage, Cursor, Profile, Rays, Trail};
+pub use profile::{BackgroundImage, Cursor, Fit, Placement, Profile, Rays, Trail};
 
 /// Everything that decides how the game looks for a particular player.
 pub struct Game {

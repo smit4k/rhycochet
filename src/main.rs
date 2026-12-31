@@ -200,7 +200,7 @@ fn parse_time(text: &str) -> Result<u32, String> {
 /// What a map looks like while it is played.
 #[derive(Args)]
 struct LookArgs {
-    /// Use a Rhythia settings file, instead of the game's defaults
+    /// Use a Rhythia skin (.rhs) or settings file (.json), instead of the game's defaults
     #[arg(long, value_name = "FILE")]
     config: Option<PathBuf>,
     /// Use the settings currently selected in your copy of Rhythia

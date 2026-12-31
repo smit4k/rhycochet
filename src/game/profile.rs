@@ -1,12 +1,14 @@
 //! The game's settings, either its defaults or from one of its settings files.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use glam::Vec3;
+use glam::{Vec2, Vec3};
 use serde_json::Value;
 
 use super::GameFiles;
+use super::skin::{self, Files};
 
 /// The name of the game's folder in the user's application data.
 const DATA_FOLDER: &str = "CapoRhythia";
@@ -19,6 +21,8 @@ pub const DEFAULT_HIT_SOUND: &str = "Sounds/default_hits/creamy.mp3";
 pub struct Profile {
     /// The folder the settings came from.
     folder: PathBuf,
+    /// The files that came with the settings, if they were from a skin.
+    packed: Arc<Files>,
     /// Settings that are in use but have no effect here yet.
     pub unsupported: Vec<&'static str>,
 
@@ -104,6 +108,30 @@ pub struct BackgroundImage {
     pub path: String,
     pub tint: Vec3,
     pub opacity: f32,
+    pub placement: Placement,
+    pub fit: Fit,
+    /// Clockwise, in radians.
+    pub rotation: f32,
+    pub flipped: bool,
+}
+
+/// The box that a background image goes in.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Placement {
+    /// Both are relative to the size of the screen, from its top left.
+    Screen { centre: Vec2, size: Vec2 },
+    /// In the world, so it moves with the camera. These are in units.
+    Space { centre: Vec2, size: Vec2 },
+}
+
+/// What to do with a background image that isn't the shape of its box.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Fit {
+    /// Fill the box, leaving out the edges of the image.
+    Cover,
+    Stretch,
+    /// Show the whole image, leaving some of the box empty.
+    Contain,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -147,17 +175,27 @@ impl Profile {
         .context("could not load your current Rhythia settings")
     }
 
+    /// Takes either a settings file or a skin that was exported from the game.
     pub fn load(path: &Path) -> Result<Self> {
-        let settings = read_json(path)?;
-        Ok(Self::new(
-            path.parent().unwrap_or(Path::new("")),
-            &Settings(settings),
-        ))
+        let bytes = read_file(path)?;
+        let (settings, packed) = if skin::is_skin(&bytes) {
+            skin::parse(&bytes).with_context(|| format!("could not open {}", path.display()))?
+        } else {
+            (parse_json(path, &bytes)?, Files::new())
+        };
+        let folder = path.parent().unwrap_or(Path::new(""));
+        Ok(Self {
+            packed: Arc::new(packed),
+            ..Self::new(folder, &Settings(settings))
+        })
     }
 
     /// Reads something that a setting names. That can be one of the game's own
-    /// files, or a path to one of the player's.
+    /// files, one that came with a skin, or a path to one of the player's.
     pub fn read(&self, files: &GameFiles, name: &str) -> Result<Vec<u8>> {
+        if let Some(bytes) = self.packed.get(name) {
+            return Ok(bytes.clone());
+        }
         if let Ok(bytes) = files.read(name) {
             return Ok(bytes.to_vec());
         }
@@ -218,17 +256,14 @@ impl Profile {
                 .iter()
                 .cloned()
                 .map(Settings)
-                .map(|image| BackgroundImage {
-                    path: image.text("Path", ""),
-                    tint: image.colour("Tint", [255.0; 3]),
-                    opacity: image.number("TintOpacity", 1.0),
-                })
+                .map(|image| image.background_image())
                 .collect(),
             _ => Vec::new(),
         };
 
         Self {
             folder: folder.to_owned(),
+            packed: Arc::default(),
             unsupported: s.unsupported(),
             camera_fov: s.number("CameraFov", 70.0).to_radians(),
             parallax: s.number("Parallax", 5.0) / 40.0,
@@ -313,9 +348,15 @@ fn is_model(skin: &str) -> bool {
 }
 
 fn read_json(path: &Path) -> Result<Value> {
-    let text = std::fs::read_to_string(path)
-        .with_context(|| format!("could not read {}", path.display()))?;
-    serde_json::from_str(text.trim_start_matches('\u{feff}'))
+    parse_json(path, &read_file(path)?)
+}
+
+fn read_file(path: &Path) -> Result<Vec<u8>> {
+    std::fs::read(path).with_context(|| format!("could not read {}", path.display()))
+}
+
+fn parse_json(path: &Path, bytes: &[u8]) -> Result<Value> {
+    skin::parse_settings(bytes)
         .with_context(|| format!("{} is not a settings file", path.display()))
 }
 
@@ -368,6 +409,32 @@ impl Settings {
         ) / 255.0
     }
 
+    fn background_image(&self) -> BackgroundImage {
+        let pair = |x, y, default| Vec2::new(self.number(x, default), self.number(y, default));
+        BackgroundImage {
+            path: self.text("Path", ""),
+            tint: self.colour("Tint", [255.0; 3]),
+            opacity: self.number("TintOpacity", 1.0).clamp(0.0, 1.0),
+            placement: match self.number("Placement", 0.0) {
+                1.0 => Placement::Space {
+                    centre: pair("SpaceX", "SpaceY", 0.0),
+                    size: pair("SpaceWidth", "SpaceHeight", 8.0),
+                },
+                _ => Placement::Screen {
+                    centre: pair("CenterX", "CenterY", 0.5),
+                    size: pair("ScaleX", "ScaleY", 1.0),
+                },
+            },
+            fit: match self.number("Fit", 0.0) {
+                0.0 => Fit::Cover,
+                2.0 => Fit::Contain,
+                _ => Fit::Stretch,
+            },
+            rotation: self.number("Rotation", 0.0).to_radians(),
+            flipped: self.flag("FlipHorizontal", false),
+        }
+    }
+
     /// 3D skins aren't supported, so the default is used instead of those.
     fn note_skin(&self) -> String {
         const DEFAULT: &str = "Textures/Game/notes/plane.png";
@@ -383,21 +450,6 @@ impl Settings {
         let differs =
             |name, default, supported: f32| (self.number(name, default) - supported).abs() > 1e-3;
         let on = |name| self.flag(name, false);
-        let image_placement = match self.value("BackgroundImages") {
-            Some(Value::Array(images)) => images.iter().cloned().map(Settings).any(|image| {
-                image.number("Fit", 2.0) != 2.0
-                    || image.number("Placement", 0.0) != 0.0
-                    || image.number("Rotation", 0.0) != 0.0
-                    || image.flag("FlipHorizontal", false)
-                    || ["CenterX", "CenterY"]
-                        .iter()
-                        .any(|n| image.number(n, 0.5) != 0.5)
-                    || ["ScaleX", "ScaleY"]
-                        .iter()
-                        .any(|n| image.number(n, 1.0) != 1.0)
-            }),
-            _ => false,
-        };
         let text = |name| self.text(name, "none");
         [
             (is_model(&self.text("NoteSkin", "")), "3D note skin"),
@@ -410,7 +462,6 @@ impl Settings {
                 "ray intensity",
             ),
             (on("BackgroundAccentFromHitNote"), "accent from hit notes"),
-            (image_placement, "background image placement"),
             (on("BloomShaderEnabled"), "bloom"),
             (!["none", ""].contains(&&*text("HitEffect")), "hit effect"),
             (self.sound("FailSound", "").is_some(), "fail sound"),
@@ -514,11 +565,30 @@ mod tests {
         assert_eq!(Profile::default().unsupported, [""; 0]);
         let on = json!({
             "BloomShaderEnabled": {"Value": true},
-            "BackgroundImages": {"Value": [{"Fit": 1}]},
+            "BackgroundGridEnabled": {"Value": true},
         });
-        assert_eq!(
-            profile(on).unsupported,
-            ["background image placement", "bloom"]
-        );
+        assert_eq!(profile(on).unsupported, ["grid background", "bloom"]);
+    }
+
+    #[test]
+    fn background_images_have_a_place() {
+        let p = profile(json!({"BackgroundImages": {"Value": [
+            {},
+            {"Fit": 2, "CenterX": 0.25, "ScaleY": 2, "Rotation": 180, "FlipHorizontal": true},
+            {"Fit": 1, "Placement": 1, "SpaceY": 3, "SpaceWidth": 4},
+        ]}}));
+        let [first, second, third] = &p.background_images[..] else {
+            panic!("there should be three");
+        };
+        let screen = |centre, size| Placement::Screen { centre, size };
+        assert_eq!(first.placement, screen(Vec2::splat(0.5), Vec2::ONE));
+        assert_eq!((first.fit, first.flipped), (Fit::Cover, false));
+        let expected = screen(Vec2::new(0.25, 0.5), Vec2::new(1.0, 2.0));
+        assert_eq!(second.placement, expected);
+        assert_eq!((second.fit, second.flipped), (Fit::Contain, true));
+        assert_eq!(second.rotation, std::f32::consts::PI);
+        let (centre, size) = (Vec2::new(0.0, 3.0), Vec2::new(4.0, 8.0));
+        assert_eq!(third.placement, Placement::Space { centre, size });
+        assert_eq!(third.fit, Fit::Stretch);
     }
 }

@@ -127,7 +127,7 @@ impl Launcher {
             ui.fill(window, 0.0, BACKGROUND.with_w(0.85));
             ui.outline(window.shrink(12.0), 8.0, MUTED);
             let style = Style::new(15.0, Weight::SemiBold, TEXT);
-            let text = "Drop a map, replays or Rhythia settings";
+            let text = "Drop a map, replays, or a Rhythia skin or settings";
             ui.text(
                 text,
                 size.x / 2.0,

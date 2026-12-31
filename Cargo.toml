@@ -21,6 +21,7 @@ signalsmith-stretch-rust = "=0.1.0"
 swash = "0.2.11"
 wgpu = "31.0.1"
 winit = "0.30.13"
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-registry = "0.101.0"

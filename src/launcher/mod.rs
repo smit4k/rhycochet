@@ -855,8 +855,11 @@ impl Launcher {
 
     fn open_dropped(&mut self, display: &Display) {
         let is_settings = |path: &PathBuf| {
-            path.extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+            path.extension().is_some_and(|extension| {
+                ["rhs", "json"]
+                    .iter()
+                    .any(|e| extension.eq_ignore_ascii_case(e))
+            })
         };
         let dropped = std::mem::take(&mut self.dropped);
         let (settings, others): (Vec<_>, Vec<_>) = dropped.into_iter().partition(is_settings);
@@ -1233,8 +1236,8 @@ fn pick_file(pick: Pick, window: &Window, proxy: EventLoopProxy<Message>) {
             .set_title("Open a map or replays")
             .add_filter("Rhythia maps and replays", &["sspm", "rhc", "rhr"]),
         Pick::Settings => dialog
-            .set_title("Open Rhythia settings")
-            .add_filter("Rhythia settings", &["json"]),
+            .set_title("Open a Rhythia skin or settings")
+            .add_filter("Rhythia skins and settings", &["rhs", "json"]),
         Pick::Game => dialog
             .set_title("Where is rhythia.exe?")
             .add_filter("Rhythia", &["exe"]),

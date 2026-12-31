@@ -13,7 +13,7 @@ use super::players::{self, add_list, add_out, cursor_scale, presence, with_comma
 use super::text::{Alignment, Typesetter};
 use crate::changes::{Changes, Mod};
 use crate::dance::{self, Mover, START_MS};
-use crate::game::{Profile, Rays, Trail};
+use crate::game::{Fit, Placement, Profile, Rays, Trail};
 use crate::judge::{Cue, Grade, Results, Ring, Tally, points};
 use crate::knockout::{Player, Rule, knock_out};
 use crate::map::Note;
@@ -21,6 +21,8 @@ use crate::replay::Replay;
 
 /// How far the camera is from where notes are hit.
 const CAMERA_DISTANCE: f32 = 3.311;
+/// How far away background images in the world are.
+const SPACE_DISTANCE: f32 = 3.5;
 /// Notes come slightly faster than the approach rate says.
 const SPEED_SCALE: f32 = 1.01;
 const BORDER_SIZE: f32 = 2.8385;
@@ -647,11 +649,6 @@ impl Stage {
     ) -> Frame {
         let mut frame = Frame::default();
         let profile = &self.profile;
-        self.add_backgrounds(&mut frame, view, image_sizes);
-        if let Some(rays) = &profile.rays {
-            add_rays(&mut frame, rays, time_ms);
-        }
-
         // With more than one cursor it follows the middle of them all, which
         // for mirror images is always that of the grid.
         let presences: Vec<_> = match &self.players[..] {
@@ -665,6 +662,11 @@ impl Stage {
         let mirror = self.performance.options.mirror.max(1);
         let middle = if mirror > 1 { Vec2::ZERO } else { middle };
         let camera = middle * profile.parallax;
+        self.add_backgrounds(&mut frame, view, image_sizes, camera);
+        if let Some(rays) = &profile.rays {
+            add_rays(&mut frame, rays, time_ms);
+        }
+
         let playfield = Plane {
             origin: (-camera).extend(-CAMERA_DISTANCE),
             right: Vec3::X,
@@ -792,20 +794,45 @@ impl Stage {
         frame.image(Image::Cursor, playfield, cursor, size, colour);
     }
 
-    /// Background images cover the whole screen, and don't move.
-    fn add_backgrounds(&self, frame: &mut Frame, view: View, image_sizes: &[Vec2]) {
+    /// `camera` is where the camera has moved to.
+    fn add_backgrounds(&self, frame: &mut Frame, view: View, image_sizes: &[Vec2], camera: Vec2) {
         let half_height = (self.profile.camera_fov / 2.0).tan();
         let screen = Vec2::new(half_height * view.width / view.height, half_height) * 2.0;
-        let plane = Plane {
-            origin: Vec3::NEG_Z,
-            right: Vec3::X,
-            up: Vec3::Y,
-        };
-        let images = self.profile.background_images.iter().zip(image_sizes);
-        for (i, (image, &size)) in images.enumerate() {
-            let size = size * (screen / size).max_element();
-            let colour = image.tint.extend(image.opacity);
-            frame.image(Image::Background(i), &plane, Vec2::ZERO, size, colour);
+        // Those in the world are in front of all those on the screen.
+        for in_space in [false, true] {
+            let images = self.profile.background_images.iter().zip(image_sizes);
+            for (i, (image, &image_size)) in images.enumerate() {
+                let (origin, size) = match image.placement {
+                    Placement::Screen { centre, size } if !in_space => {
+                        let centre = (centre - 0.5) * Vec2::new(1.0, -1.0) * screen;
+                        (centre.extend(-1.0), size * screen)
+                    }
+                    Placement::Space { centre, size } if in_space => {
+                        ((centre - camera).extend(-SPACE_DISTANCE), size)
+                    }
+                    _ => continue,
+                };
+                if size.min_element() <= 0.0 {
+                    continue;
+                }
+                let plane = Plane {
+                    origin,
+                    right: Vec3::X,
+                    up: Vec3::Y,
+                };
+                let (size, [mut min, mut max]) = fit(image.fit, image_size, size);
+                if image.flipped {
+                    std::mem::swap(&mut min.x, &mut max.x);
+                }
+                frame.quad(
+                    Image::Background(i),
+                    &plane.turned(-image.rotation),
+                    -size / 2.0,
+                    size / 2.0,
+                    [min, max],
+                    image.tint.extend(image.opacity),
+                );
+            }
         }
     }
 
@@ -1224,6 +1251,21 @@ const RAYS: [(f32, f32, f64); 11] = [
     (357.8, 2.58, 3220.0),
 ];
 
+/// How large to draw an image in a box, and which part of it, as the top left
+/// and bottom right corners.
+fn fit(fit: Fit, image: Vec2, area: Vec2) -> (Vec2, [Vec2; 2]) {
+    let whole = [Vec2::ZERO, Vec2::ONE];
+    let scale = area / image;
+    match fit {
+        Fit::Cover => {
+            let edge = (1.0 - scale / scale.max_element()) / 2.0;
+            (area, [edge, 1.0 - edge])
+        }
+        Fit::Stretch => (area, whole),
+        Fit::Contain => (image * scale.min_element(), whole),
+    }
+}
+
 fn add_rays(frame: &mut Frame, rays: &Rays, time_ms: f64) {
     let count = (rays.intensity * RAYS_PER_INTENSITY).round().max(0.0) as usize;
     let extra = (1u32..).map(|i| {
@@ -1287,6 +1329,16 @@ mod tests {
         right: Vec3::X,
         up: Vec3::Y,
     };
+
+    #[test]
+    fn images_fit_in_boxes() {
+        let (image, area) = (Vec2::new(4.0, 2.0), Vec2::splat(1.0));
+        let whole = [Vec2::ZERO, Vec2::ONE];
+        assert_eq!(fit(Fit::Stretch, image, area), (area, whole));
+        assert_eq!(fit(Fit::Contain, image, area), (Vec2::new(1.0, 0.5), whole));
+        let middle = [Vec2::new(0.25, 0.0), Vec2::new(0.75, 1.0)];
+        assert_eq!(fit(Fit::Cover, image, area), (area, middle));
+    }
 
     fn stage(times_ms: &[u32], song_length_ms: f64) -> Stage {
         changed_stage(times_ms, song_length_ms, Changes::default())

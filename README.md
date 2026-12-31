@@ -25,6 +25,8 @@ The zip comes with [ffmpeg](https://ffmpeg.org), which records videos. Keep it n
 
 Maps you have downloaded in Rhythia are listed automatically. You can also drop in `.sspm` and `.rhc` files.
 
+To use someone's skin, drop in its `.rhs` file, or a `.json` settings file.
+
 If Discord is open then your profile shows what you are watching, which can be turned off in the settings.
 
 It works from the command line too:

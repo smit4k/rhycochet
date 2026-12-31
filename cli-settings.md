@@ -43,7 +43,7 @@ For `play` and `record`.
 | Option | Default | What it does |
 | --- | --- | --- |
 | `--my-config` | Off | Uses the settings currently selected in your copy of Rhythia |
-| `--config <FILE>` | Rhythia's defaults | Uses a Rhythia settings file. Can't be used with `--my-config` |
+| `--config <FILE>` | Rhythia's defaults | Uses a Rhythia skin (`.rhs`) or settings file (`.json`). Can't be used with `--my-config` |
 | `--game <FILE>` | Found through Steam | Where `rhythia.exe` is |
 | `--no-hud` | Off | Only shows the playfield, without what is around it |
 
